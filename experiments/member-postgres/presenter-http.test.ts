@@ -28,7 +28,7 @@ const HOUSEHOLD_PAIR=generateKeyPairSync('ed25519'),HOUSE=houseOf(HOUSEHOLD_PAIR
 function shop(name:string){
  const presenter={id:'presenter-'+name,pair:generateKeyPairSync('ed25519')},merchant={id:'merchant-'+name,pair:generateKeyPairSync('ed25519')};
  const catalogue=(version:string,named=presenter.id)=>{
-  const body={version,presenter:named,products:{['tea-'+name]:{merchant:merchant.id,maker:'maker-'+name,ships:'carrier-'+name,price:1200,physical:{ambient:true,keeps_for_days:365,fits_ten_per_container:true,regulated:false}}}};
+  const body={version,presenter:named,products:{['tea-'+name]:{merchant:merchant.id,maker:'maker-'+name,ships:'carrier-'+name,price:1200,name:'Tea '+name.toUpperCase(),physical:{ambient:true,keeps_for_days:365,fits_ten_per_container:true,regulated:false}}}};
   return {...body,signature:sign(null,canonicalConfig(body),presenter.pair.privateKey).toString('base64')};
  };
  const disclosure=(forMerchant=merchant.id)=>{
@@ -125,7 +125,7 @@ test('presenter opens a product-bound request and can read one bit only after th
  const s=await setup(),at=Date.now(),create='/presenter/permission-requests';
  expect((await s.send(s.tokenA,'/presenter/configs',s.a.catalogue('permission-1'))).status).toBe(201);
  const input={household:HOUSE,product:'tea-a',product_name:'Tea A',review_expires_at:at+10_000,access_expires_at:at+20_000};
- for(const changed of [{...input,presenter:s.b.presenter.id},{...input,scope:['offers']},{...input,product_name:''},{...input,review_expires_at:1}])expect((await s.send(s.tokenA,create,changed)).status).not.toBe(201);
+ for(const changed of [{...input,presenter:s.b.presenter.id},{...input,scope:['offers']},{...input,product_name:''},{...input,product_name:'A different item'},{...input,review_expires_at:1}])expect((await s.send(s.tokenA,create,changed)).status).not.toBe(201);
  const opened=await s.send(s.tokenA,create,input);expect(opened.status).toBe(201);const review=await opened.json() as any;
  expect(review).toMatchObject({state:'pending',terms:{household:HOUSE,requester:{id:s.a.presenter.id,name:'Shop A'},action:'Check whether you already have Tea A',purpose:'Avoid proposing a gift you already have',fields:[{id:'duplicate_check'}]}});
  expect(JSON.stringify(review)).not.toContain('tea-a');expect(Object.keys(review).sort()).toEqual(['decidedAt','digest','permission','state','terms']);
@@ -134,7 +134,15 @@ test('presenter opens a product-bound request and can read one bit only after th
  const granted=await s.unit.run(store=>{const rows=store.map<any>('member_permission_requests'),row=rows.get(review.terms.requestID),ledger=new PermissionLedger(store),permission=ledger.grant({household:HOUSE,grantee:s.a.presenter.id,scope:['duplicate_check'],purpose:review.terms.purpose,expires_at:review.terms.accessExpiresAt,asked_from:row.actionID,now:at});row.state='granted';row.permissionID=permission.id;row.decidedAt=at;rows.set(review.terms.requestID,row);return permission;});
  expect(await(await s.send(s.tokenA,query,{})).json()).toEqual({already_received:false});
  expect(await s.unit.run(store=>new PermissionLedger(store).queriesFor(HOUSE))).toEqual([expect.objectContaining({asked_by:s.a.presenter.id,product:'tea-a',answered:false})]);
- await s.unit.run(store=>new PermissionLedger(store).revoke(HOUSE,granted.id,at+1));
+ const otherResponse=await s.send(s.tokenA,create,input);expect(otherResponse.status).toBe(201);
+ const other=await otherResponse.json() as typeof review;
+ await s.unit.run(store=>{
+  const ledger=new PermissionLedger(store),requests=store.map<any>('member_permission_requests'),row=requests.get(other.terms.requestID);
+  const live=ledger.grant({household:HOUSE,grantee:s.a.presenter.id,scope:['duplicate_check'],purpose:other.terms.purpose,expires_at:other.terms.accessExpiresAt,asked_from:row.actionID,now:at});
+  requests.set(row.terms.requestID,{...row,state:'granted',permissionID:live.id,decidedAt:at});
+  ledger.revoke(HOUSE,granted.id,at+1);
+ });
+ expect((await s.send(s.tokenA,'/presenter/permission-requests/'+other.terms.requestID+'/duplicate-check',{})).status).toBe(200);
  expect((await s.send(s.tokenA,query,{})).status).toBe(404);
 });
 

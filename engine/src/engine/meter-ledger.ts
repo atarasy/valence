@@ -1,4 +1,5 @@
 import { conflict, unprocessable, ValenceError } from "../common/errors.js";
+import type { Store } from "../common/store.js";
 import type { Ledger, Reservation } from "./ledger.js";
 
 /**
@@ -44,11 +45,24 @@ export class MeterLedger implements Ledger {
    * by a write with a gap in between. Holding the number the reserve returned
    * closes the gap, and `get` serves it to the engine.
    */
-  private readonly held = new Map<string, Reservation>();
+  private readonly held: Map<string, Reservation>;
+  private readonly writes = new Map<string, Promise<void>>();
 
-  constructor(private readonly config: MeterConfig) {
+  constructor(private readonly config: MeterConfig, store?: Store) {
     if (!config.baseUrl || !config.serviceId || !config.apiKey) {
       throw new Error("MeterLedger needs baseUrl, serviceId and apiKey");
+    }
+    this.held = store?.map<Reservation>("meter_reservations") ?? new Map();
+  }
+
+  private async serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const next = (this.writes.get(id) ?? Promise.resolve()).then(work);
+    const drained = next.then(() => {}, () => {});
+    this.writes.set(id, drained);
+    try {
+      return await next;
+    } finally {
+      if (this.writes.get(id) === drained) this.writes.delete(id);
     }
   }
 
@@ -68,16 +82,19 @@ export class MeterLedger implements Ledger {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      const text = await response.text();
-      const parsed = text === "" ? undefined : JSON.parse(text);
       if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
         throw new ValenceError(
           response.status === 402 ? 402 : 502,
           "ledger_refused",
-          `meter ${path} returned ${response.status}: ${text.slice(0, 200)}`
+          "Meter declined the ledger operation"
         );
       }
-      return parsed;
+      const text = await response.text();
+      return text === "" ? undefined : JSON.parse(text);
+    } catch (error) {
+      if (error instanceof ValenceError) throw error;
+      throw new ValenceError(502, "ledger_unavailable", "Meter could not complete the ledger operation");
     } finally {
       clearTimeout(timer);
     }
@@ -89,84 +106,91 @@ export class MeterLedger implements Ledger {
     amount: number;
     expiresAt: number;
   }): Promise<Reservation> {
-    const existing = this.held.get(input.requestId);
-    if (existing) return existing;
+    return this.serialize(input.requestId, async () => {
+      const existing = this.held.get(input.requestId);
+      if (existing) return existing;
 
-    const body = await this.post("/api/v1/meter/authorize", {
-      serviceId: this.config.serviceId,
-      customerLocalId: input.household,
-      tool: this.config.tool,
-      provider: this.config.provider,
-      credits: input.amount,
-      requestId: input.requestId,
+      const body = await this.post("/api/v1/meter/authorize", {
+        serviceId: this.config.serviceId,
+        customerLocalId: input.household,
+        tool: this.config.tool,
+        provider: this.config.provider,
+        credits: input.amount,
+        requestId: input.requestId,
+      });
+      const reservation = (body as { reservation?: MeterReservation }).reservation;
+      if (!reservation) {
+        throw conflict("no_reservation", "meter authorize returned no reservation");
+      }
+
+      const row: Reservation = {
+        requestId: input.requestId,
+        household: input.household,
+        // Meter's own number, not the one that was asked for. If it held less
+        // than the offer's upper bound, the ceiling is its number.
+        reserved: reservation.credits,
+        expiresAt: input.expiresAt,
+        status: reservation.status,
+        committed: null,
+      };
+      this.held.set(input.requestId, row);
+      return row;
     });
-    const reservation = (body as { reservation?: MeterReservation }).reservation;
-    if (!reservation) {
-      throw conflict("no_reservation", "meter authorize returned no reservation");
-    }
-
-    const row: Reservation = {
-      requestId: input.requestId,
-      household: input.household,
-      // Meter's own number, not the one that was asked for. If it held less
-      // than the offer's upper bound, the ceiling is its number.
-      reserved: reservation.credits,
-      expiresAt: input.expiresAt,
-      status: reservation.status,
-      committed: null,
-    };
-    this.held.set(input.requestId, row);
-    return row;
   }
 
   async commit(input: { requestId: string; amount: number }): Promise<Reservation> {
-    const row = this.held.get(input.requestId);
-    if (!row) {
-      throw conflict("no_reservation", `no reservation for ${input.requestId}`);
-    }
-    if (row.status === "committed") return row;
-    if (row.status === "released") {
-      throw conflict("reservation_released", `reservation ${input.requestId} was released`);
-    }
+    return this.serialize(input.requestId, async () => {
+      const row = this.held.get(input.requestId);
+      if (!row) {
+        throw conflict("no_reservation", `no reservation for ${input.requestId}`);
+      }
+      if (row.status === "committed") return row;
+      if (row.status === "released") {
+        throw conflict("reservation_released", `reservation ${input.requestId} was released`);
+      }
 
-    // The ceiling, checked before the call rather than after it. Meter would
-    // accept this and charge the difference.
-    if (input.amount > row.reserved) {
-      throw unprocessable(
-        "settlement_exceeds_reserve",
-        `settlement of ${input.amount} exceeds the reserved ${row.reserved}`
-      );
-    }
+      // The ceiling, checked before the call rather than after it. Meter would
+      // accept this and charge the difference.
+      if (input.amount > row.reserved) {
+        throw unprocessable(
+          "settlement_exceeds_reserve",
+          `settlement of ${input.amount} exceeds the reserved ${row.reserved}`
+        );
+      }
 
-    await this.post("/api/v1/meter/commit", {
-      serviceId: this.config.serviceId,
-      customerLocalId: row.household,
-      tool: this.config.tool,
-      provider: this.config.provider,
-      credits: input.amount,
-      requestId: input.requestId,
+      await this.post("/api/v1/meter/commit", {
+        serviceId: this.config.serviceId,
+        customerLocalId: row.household,
+        tool: this.config.tool,
+        provider: this.config.provider,
+        credits: input.amount,
+        requestId: input.requestId,
+      });
+      const committed = { ...row, status: "committed" as const, committed: input.amount };
+      this.held.set(input.requestId, committed);
+      return committed;
     });
-    row.status = "committed";
-    row.committed = input.amount;
-    return row;
   }
 
   async release(input: { requestId: string; reason: string }): Promise<Reservation> {
-    const row = this.held.get(input.requestId);
-    if (!row) {
-      throw conflict("no_reservation", `no reservation for ${input.requestId}`);
-    }
-    if (row.status === "held") {
-      await this.post("/api/v1/meter/release", {
-        serviceId: this.config.serviceId,
-        customerLocalId: row.household,
-        requestId: input.requestId,
-        reason: input.reason,
-      });
-      row.status = "released";
-      row.committed = 0;
-    }
-    return row;
+    return this.serialize(input.requestId, async () => {
+      const row = this.held.get(input.requestId);
+      if (!row) {
+        throw conflict("no_reservation", `no reservation for ${input.requestId}`);
+      }
+      if (row.status === "held") {
+        await this.post("/api/v1/meter/release", {
+          serviceId: this.config.serviceId,
+          customerLocalId: row.household,
+          requestId: input.requestId,
+          reason: input.reason,
+        });
+        const released = { ...row, status: "released" as const, committed: 0 };
+        this.held.set(input.requestId, released);
+        return released;
+      }
+      return row;
+    });
   }
 
   get(requestId: string): Reservation | undefined {

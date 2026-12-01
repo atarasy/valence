@@ -83,7 +83,7 @@ const ledger = process.env.METER_BASE_URL
       apiKey: process.env.METER_API_KEY ?? "",
       tool: process.env.METER_TOOL ?? "valence.offer",
       provider: process.env.METER_PROVIDER ?? "valence",
-    })
+    }, store)
   : new InMemoryLedger(store);
 
 // Clause 46. The registry is what "in the network" means, so it is built
@@ -162,5 +162,22 @@ if (process.env.VALENCE_HUB_URL) {
   );
   process.exit(1);
 }
-Bun.serve({ port, fetch: createApp(engine, hub, roles) });
-console.log(`valence-engine listening on http://localhost:${port}`);
+
+// The reference routes include in-process operator capabilities. The launcher
+// trusts local callers only, and refuses browser requests addressed to other origins.
+const app = createApp(engine, hub, roles);
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  fetch(request) {
+    const url = new URL(request.url);
+    const origin = request.headers.get("origin");
+    if (!["localhost", "127.0.0.1"].includes(url.hostname) ||
+        (origin !== null && origin !== url.origin) ||
+        ["same-site", "cross-site"].includes(request.headers.get("sec-fetch-site") ?? "")) {
+      return Response.json({ error: "request_unavailable" }, { status: 403 });
+    }
+    return app(request);
+  },
+});
+console.log(`valence-engine listening on http://127.0.0.1:${server.port}`);

@@ -3,7 +3,6 @@ import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { NodeExport } from '../../engine/src/hub/node.ts';
 import type { ReturnTypeMemberRuntime } from './runtime.ts';
 import { records } from './records.ts';
-import type { MemberRecoveryMove } from './member-recovery.ts';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const b64 = /^[A-Za-z0-9_-]+$/;
@@ -12,8 +11,9 @@ type Move = { id: string; household: string; sourceOrigin: string; targetOrigin:
 type Imported = { digest: string; household: string; sourceOrigin: string; targetOrigin: string; move: string; importedAt: number; nodeDigest: string; privateRecords: number };
 type Preparation = { id: string; move: string; household: string; credential: string; challenge: string; receiptDigest: string; expiresAt: number };
 type ImportPreparation = { id: string; archiveDigest: string; household: string; credential: string; challenge: string; expiresAt: number };
+type EmptyRecovery = { profile: 'atarasy.member-recovery-move.1'; keys: []; configurations: []; requests: []; logs: [] };
 
-export type MemberHostArchive = { profile: 'atarasy.member-host-archive.1'; move: string; household: string; sourceOrigin: string; targetOrigin: string; exportedAt: number; node: NodeExport; privateRecords: PrivateRecord[]; recovery: MemberRecoveryMove };
+export type MemberHostArchive = { profile: 'atarasy.member-host-archive.1'; move: string; household: string; sourceOrigin: string; targetOrigin: string; exportedAt: number; node: NodeExport; privateRecords: PrivateRecord[]; recovery: EmptyRecovery };
 export type MemberHostImportReceipt = { profile: 'atarasy.member-host-import-receipt.1'; move: string; household: string; sourceOrigin: string; targetOrigin: string; archiveDigest: string; nodeDigest: string; privateRecords: number; importedAt: number };
 export type MemberHostImportAttestation = { profile: 'atarasy.member-host-import-attestation.1'; receipt: MemberHostImportReceipt; proof: { credential: string; assertion: AuthenticationResponseJSON } };
 
@@ -42,6 +42,11 @@ function decodeArchive(encoded: unknown, suppliedDigest: unknown): { archive: Me
   let value: unknown; try { value = JSON.parse(bytes.toString('utf8')); } catch { return fail(400, 'invalid_host_move'); }
   const object = exact(value, ['profile', 'move', 'household', 'sourceOrigin', 'targetOrigin', 'exportedAt', 'node', 'privateRecords', 'recovery']);
   if (object.profile !== 'atarasy.member-host-archive.1' || typeof object.move !== 'string' || !uuid.test(object.move) || typeof object.household !== 'string' || typeof object.exportedAt !== 'number' || !Number.isSafeInteger(object.exportedAt) || object.exportedAt < 0 || !Array.isArray(object.privateRecords) || object.privateRecords.length > 10_000 || !object.node || typeof object.node !== 'object' || !object.recovery || typeof object.recovery !== 'object') fail(400, 'invalid_host_move');
+  // A member-carried checksum cannot authorise transfer of any recovery record or key.
+  const recovery = exact(object.recovery, ['profile', 'keys', 'configurations', 'requests', 'logs']);
+  if (recovery.profile !== 'atarasy.member-recovery-move.1' || [recovery.keys, recovery.configurations, recovery.requests, recovery.logs].some(rows => !Array.isArray(rows) || rows.length !== 0)) {
+    fail(409, 'recovery_transfer_required');
+  }
   origin(object.sourceOrigin); origin(object.targetOrigin);
   return { archive: value as MemberHostArchive, digest: fixedDigest };
 }
@@ -76,18 +81,30 @@ export function openMemberHostMove(r: ReturnTypeMemberRuntime, policy: { origin:
     const fixed = value!;
     return { profile: 'atarasy.member-host-import-receipt.1', move: fixed.move, household: fixed.household, sourceOrigin: fixed.sourceOrigin, targetOrigin: fixed.targetOrigin, archiveDigest: fixed.digest, nodeDigest: fixed.nodeDigest, privateRecords: fixed.privateRecords, importedAt: fixed.importedAt };
   }
+  const expiresAt = (move: Move) => move.createdAt + policy.maximumLifetimeMs;
   return {
-    prepareExport(token: string, target: unknown, node: NodeExport, privateRecords: PrivateRecord[], recovery: MemberRecoveryMove) {
+    prepareExport(token: string, target: unknown, node: NodeExport, privateRecords: PrivateRecord[]) {
       const who = session(token), targetOrigin = origin(target);
       if (targetOrigin === policy.origin || node.household !== who.household || !Array.isArray(privateRecords)) fail(400, 'invalid_host_move');
-      const id = randomUUID(), archive: MemberHostArchive = { profile: 'atarasy.member-host-archive.1', move: id, household: who.household, sourceOrigin: policy.origin, targetOrigin, exportedAt: now(), node, privateRecords, recovery };
+      const at = now();
+      moves.deleteWhere(move => move.state === 'prepared' && expiresAt(move) <= at);
+      if (moves.find(move => move.household === who.household && move.state === 'prepared')) fail(409, 'host_move_pending');
+      const id = randomUUID(), archive: MemberHostArchive = { profile: 'atarasy.member-host-archive.1', move: id, household: who.household, sourceOrigin: policy.origin, targetOrigin, exportedAt: at, node, privateRecords, recovery: { profile: 'atarasy.member-recovery-move.1', keys: [], configurations: [], requests: [], logs: [] } };
       const bytes = Buffer.from(JSON.stringify(archive)), archiveDigest = digest(bytes), row: Move = { id, household: who.household, sourceOrigin: policy.origin, targetOrigin, digest: archiveDigest, state: 'prepared', createdAt: archive.exportedAt, retiredAt: null, receiptDigest: null };
+      if (bytes.length > 4_000_000) fail(413, 'host_move_archive_limit');
       moves.insert(id, row);
       return { profile: 'atarasy.member-host-export.1' as const, id, household: who.household, sourceOrigin: policy.origin, targetOrigin, digest: archiveDigest, archive: bytes.toString('base64url'), createdAt: archive.exportedAt };
+    },
+    cancel(token: string, id: string) {
+      const who = session(token), move = moves.get(id);
+      if (!move || move.household !== who.household || move.state !== 'prepared') fail(404, 'host_move_unavailable');
+      moves.delete(id);
+      preparations.deleteWhere(row => row.move === id && row.household === who.household);
     },
     inspectArchive(token: string, encoded: unknown, suppliedDigest: unknown) {
       const who = session(token), decoded = decodeArchive(encoded, suppliedDigest);
       if (decoded.archive.household !== who.household || decoded.archive.targetOrigin !== policy.origin || decoded.archive.sourceOrigin === policy.origin) fail(404, 'host_move_unavailable');
+      if (decoded.archive.exportedAt > now() || decoded.archive.exportedAt + policy.maximumLifetimeMs <= now()) fail(409, 'host_move_expired');
       return decoded;
     },
     imported(token: string, archive: MemberHostArchive, archiveDigest: string, nodeDigest: string, privateRecords: number): MemberHostImportReceipt {
@@ -117,7 +134,7 @@ export function openMemberHostMove(r: ReturnTypeMemberRuntime, policy: { origin:
     },
     async prepareRetirement(token: string, id: string, suppliedAttestation: unknown) {
       const who = session(token), move = moves.get(id), attested = attestation(suppliedAttestation), imported = attested.receipt, receiptDigest = digest(JSON.stringify(attested));
-      if (!move || move.household !== who.household || move.state !== 'prepared' || imported.move !== move.id || imported.household !== move.household || imported.sourceOrigin !== move.sourceOrigin || imported.targetOrigin !== move.targetOrigin || imported.archiveDigest !== move.digest) fail(404, 'host_move_unavailable');
+      if (!move || move.household !== who.household || move.state !== 'prepared' || expiresAt(move) <= now() || imported.move !== move.id || imported.household !== move.household || imported.sourceOrigin !== move.sourceOrigin || imported.targetOrigin !== move.targetOrigin || imported.archiveDigest !== move.digest) fail(404, 'host_move_unavailable');
       if (attested.proof.credential !== who.credential) fail(404, 'host_move_unavailable');
       const fixed = move!;
       try { await r.login.verifyPortableAssertion(who.credential, importChallenge(imported), attested.proof.assertion, fixed.targetOrigin); } catch { fail(404, 'host_move_unavailable'); }
@@ -125,7 +142,7 @@ export function openMemberHostMove(r: ReturnTypeMemberRuntime, policy: { origin:
     },
     async retire(token: string, id: string, value: unknown) {
       const who = session(token), body = exact(value, ['assertion', 'attestation', 'preparation']), move = moves.get(id), attested = attestation(body.attestation), imported = attested.receipt, receiptDigest = digest(JSON.stringify(attested));
-      if (!move || move.household !== who.household || move.state !== 'prepared' || imported.move !== move.id || imported.household !== move.household || imported.sourceOrigin !== move.sourceOrigin || imported.targetOrigin !== move.targetOrigin || imported.archiveDigest !== move.digest || typeof body.preparation !== 'string') fail(404, 'host_move_unavailable');
+      if (!move || move.household !== who.household || move.state !== 'prepared' || expiresAt(move) <= now() || imported.move !== move.id || imported.household !== move.household || imported.sourceOrigin !== move.sourceOrigin || imported.targetOrigin !== move.targetOrigin || imported.archiveDigest !== move.digest || typeof body.preparation !== 'string') fail(404, 'host_move_unavailable');
       const fixed = move!, preparationID = body.preparation as string, prepared = preparations.get(preparationID);
       if (!prepared || prepared.move !== fixed.id || prepared.household !== who.household || prepared.credential !== who.credential || prepared.challenge !== challenge(fixed, receiptDigest) || prepared.receiptDigest !== receiptDigest || prepared.expiresAt <= now()) fail(404, 'host_move_unavailable');
       const fixedPrepared = prepared!;

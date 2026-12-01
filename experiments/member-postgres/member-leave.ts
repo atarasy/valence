@@ -2,18 +2,18 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { ReturnTypeMemberRuntime } from './runtime.ts';
 import { records } from './records.ts';
-import { owner as privateNodeOwner } from './private-node.ts';
+import { owner as privateNodeOwner, privateNodeRetirements } from './private-node.ts';
 import { leaveBlockers, leaveHost, type Blocker, type LeaveContext } from '../../engine/src/hub/leave.ts';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 type Preparation = { id: string; household: string; credential: string; challenge: string; expiresAt: number };
-type HostMove = { id: string; household: string; state: 'prepared' | 'retired' };
+type HostMove = { id: string; household: string; state: 'prepared' | 'retired'; createdAt: number };
 type HostMovePreparation = { id: string; household: string };
 type HostImport = { digest: string; household: string };
 type HostImportPreparation = { id: string; household: string; expiresAt: number };
 type RecoveryKey = { household: string };
-type RecoveryConfiguration = { owner: string; recoverer: string };
+type RecoveryConfiguration = { owner: string; recoverer: string; recovererUnavailable?: true };
 type RecoveryRequest = { id: string; owner: string; recoverer: string; state: 'pending' | 'approved' | 'completed' | 'cancelled' };
 type RecoveryLog = { id: string; owner: string };
 type RecoveryPreparation = { id: string; household: string; expiresAt: number };
@@ -60,7 +60,7 @@ function sweep<T extends object>(table: ReturnType<typeof records<T>>, predicate
  * `used.has(namespace)`) and those six are already open by the time this
  * module runs.
  */
-export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, policy: { origin: string; rpID: string; maximumLifetimeMs: number }) {
+export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, policy: { origin: string; rpID: string; maximumLifetimeMs: number; allowHostMoves: boolean }) {
   const preparations = records<Preparation>(r.path, 'member_leave_preparations');
   const hostMoves = records<HostMove>(r.path, 'member_host_moves');
   const hostMovePreparations = records<HostMovePreparation>(r.path, 'member_host_move_preparations');
@@ -95,16 +95,19 @@ export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, p
    */
   function blockersFor(household: string): Blocker[] {
     const at = now(), blockers: Blocker[] = [...leaveBlockers(ctx, household, at)];
-    hostMoves.each(m => { if (m.household === household && m.state === 'prepared') blockers.push({ kind: 'host_move_pending', id: m.id }); });
-    hostImportPreparations.each(p => { if (p.household === household && p.expiresAt > at) blockers.push({ kind: 'host_move_pending', id: p.id }); });
+    if (policy.allowHostMoves) {
+      hostMoves.each(m => { if (m.household === household && m.state === 'prepared' && m.createdAt + policy.maximumLifetimeMs > at) blockers.push({ kind: 'host_move_pending', id: m.id }); });
+      hostImportPreparations.each(p => { if (p.household === household && p.expiresAt > at) blockers.push({ kind: 'host_move_pending', id: p.id }); });
+    }
     const op = r.operations.find(v => v.household === household && ['prepared', 'dispatching', 'uncertain'].includes(v.state) && v.expiresAt > at);
     if (op) blockers.push({ kind: 'operation_pending', id: op.id });
     mandateChanges.each(c => { if (c.mandate.household === household && c.state === 'pending') blockers.push({ kind: 'mandate_change_pending', id: c.id }); });
-    recoveryRequests.each(row => { if ((row.owner === household || row.recoverer === household) && ['pending', 'approved'].includes(row.state)) blockers.push({ kind: 'recovery_request_pending', id: row.id }); });
+    // Being named or invited is not acceptance. Only a recoverer's signed approval creates an obligation.
+    recoveryRequests.each(row => {
+      if ((row.owner === household && (row.state === 'pending' || row.state === 'approved')) ||
+          (row.recoverer === household && row.state === 'approved')) blockers.push({ kind: 'recovery_request_pending', id: row.id });
+    });
     recoveryPreparations.each(p => { if (p.household === household && p.expiresAt > at) blockers.push({ kind: 'recovery_request_pending', id: p.id }); });
-    // §14.3: a role held for another household blocks, and this service's own
-    // two-of-three recovery names its recoverer here, apart from the engine's.
-    recoveryConfigurations.each(c => { if (c.recoverer === household && c.owner !== household) blockers.push({ kind: 'recoverer', id: c.owner }); });
     return blockers;
   }
 
@@ -121,7 +124,7 @@ export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, p
       const who = session(token), blockers = blockersFor(who.household);
       if (blockers.length) fail(409, 'leave_blocked', blockers);
       const at = now(), expiresAt = at + policy.maximumLifetimeMs, id = randomUUID(), value = reviewDigest(id, who.household, expiresAt);
-      preparations.deleteWhere(row => row.expiresAt <= at);
+      preparations.deleteWhere(row => row.expiresAt <= at || row.credential === who.credential);
       preparations.insert(id, { id, household: who.household, credential: who.credential, challenge: value, expiresAt });
       return {
         profile: 'atarasy.member-leave.1' as const, id, household: who.household, origin: policy.origin, rpID: policy.rpID, expiresAt, digest: value,
@@ -176,7 +179,13 @@ export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, p
       bump('host_import_preparations', sweep(hostImportPreparations, p => p.household === household));
       bump('recovery_keys', sweep(recoveryKeys, k => k.household === household));
       bump('recovery_configurations', sweep(recoveryConfigurations, c => c.owner === household));
+      recoveryConfigurations.each(c => {
+        if (c.recoverer === household && c.owner !== household) recoveryConfigurations.put(c.owner, { ...c, recovererUnavailable: true });
+      });
       bump('recovery_requests', sweep(recoveryRequests, row => row.owner === household));
+      recoveryRequests.each(row => {
+        if (row.recoverer === household && row.state === 'pending') recoveryRequests.put(row.id, { ...row, state: 'cancelled', updatedAt: leftAt });
+      });
       bump('recovery_logs', sweep(recoveryLogs, log => log.owner === household));
       bump('recovery_preparations', sweep(recoveryPreparations, p => p.household === household));
       bump('mandate_changes', sweep(mandateChanges, c => c.mandate.household === household));
@@ -185,6 +194,7 @@ export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, p
       bump('android_refresh_subscriptions', sweep(androidRefreshSubscriptions, s => s.household === household));
       const expectedOwner = privateNodeOwner(household);
       bump('private_node_records', sweep(privateRecords, row => row.owner === expectedOwner));
+      if (r.path.store.map(privateNodeRetirements).delete(expectedOwner)) bump('private_node_retirements', 1);
       return { profile: 'atarasy.member-left.1' as const, household, leftAt, deleted };
     },
   };

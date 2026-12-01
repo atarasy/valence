@@ -1,4 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openStore, type Store } from "../src/common/store.js";
 import { MeterLedger } from "../src/engine/meter-ledger.js";
 import { ValenceEngine } from "../src/engine/offers.js";
 import { CONFIG_VERSION, HOUR, HOUSEHOLD, MANDATE, MANDATE_PAIR, MERCHANT_PAIR, PRESENTER_PAIR, decideSigned, disclosureFor, signConfig } from "./helpers.js";
@@ -66,14 +70,14 @@ const server = Bun.serve({
 
 afterAll(() => server.stop(true));
 
-const makeLedger = () =>
+const makeLedger = (store?: Store) =>
   new MeterLedger({
     baseUrl: `http://localhost:${server.port}`,
     serviceId: "svc-test",
     apiKey: "key-test",
     tool: "valence.offer",
     provider: "valence",
-  });
+  }, store);
 
 const makeEngine = (ledger: MeterLedger) => {
   const engine = new ValenceEngine(ledger, {
@@ -136,6 +140,25 @@ describe("the stand-in behaves as Meter was measured to", () => {
 });
 
 describe("MeterLedger", () => {
+  test("a persisted Meter hold retains its ceiling and final amount after reopening", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "valence-meter-"));
+    const path = join(dir, "engine.sqlite");
+    let store = openStore(path);
+    try {
+      await makeLedger(store).reserve({ requestId: "persisted-hold", household: HOUSEHOLD, amount: 50, expiresAt: Date.now() + HOUR });
+      store.close();
+      store = openStore(path);
+      const ledger = makeLedger(store);
+      expect(ledger.get("persisted-hold")).toMatchObject({ reserved: 50, status: "held" });
+      await ledger.commit({ requestId: "persisted-hold", amount: 30 });
+      store.close();
+      store = openStore(path);
+      expect(makeLedger(store).get("persisted-hold")).toMatchObject({ reserved: 50, status: "committed", committed: 30 });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("present reserves the offer's upper bound", async () => {
     const ledger = makeLedger();
     const engine = makeEngine(ledger);
@@ -238,7 +261,7 @@ describe("MeterLedger", () => {
       committed: null,
     });
     await expect(ledger.commit({ requestId: "poor", amount: 9_000 })).rejects.toThrow(
-      /meter/
+      "Meter declined the ledger operation"
     );
     balance = 1_000_000;
   });

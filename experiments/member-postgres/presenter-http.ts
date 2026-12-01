@@ -69,9 +69,14 @@ export async function presenterRequest(r:Runtime,hub:Hub,request:Request,input:u
   if(!credential.displayName)return reply(409,{error:'presenter_name_required',message:'rotate this presenter credential with an operator-registered display name'});
   for(const key of ['household','product','product_name'])identifier(b[key],key);
   if(!Number.isSafeInteger(b.review_expires_at)||!Number.isSafeInteger(b.access_expires_at))return reply(400,{error:'malformed',message:'request expiries must be safe whole numbers'});
-  if(!r.engine.configsForPresenter(presenter).some(c=>Object.hasOwn(c.products,b.product as string)))return reply(422,{error:'unknown_product',message:'the requested product is not in this presenter\'s catalogue'});
+  const product=b.product as string;
+  const catalogue=r.engine.configsForPresenter(presenter).findLast(c=>Object.hasOwn(c.products,product));
+  if(!catalogue)return reply(422,{error:'unknown_product',message:'the requested product is not in this presenter\'s catalogue'});
+  const entry=catalogue.products[product]!;
+  const display=entry.variant?`${entry.name??product} (${entry.variant})`:entry.name??product;
+  if(b.product_name!==display)return reply(422,{error:'product_name_mismatch',message:'use the product display from the current signed catalogue'});
   const {openPermissionRequests}=await import('./permission-requests.ts');
-  try{return reply(201,openPermissionRequests(r,hub.permissions).issueDuplicateCheck({household:b.household as string,product:b.product as string,productName:b.product_name as string,requester:{id:presenter,name:credential.displayName},reviewExpiresAt:b.review_expires_at as number,accessExpiresAt:b.access_expires_at as number}));}
+  try{return reply(201,openPermissionRequests(r,hub.permissions).issueDuplicateCheck({household:b.household as string,product,productName:display,requester:{id:presenter,name:credential.displayName},reviewExpiresAt:b.review_expires_at as number,accessExpiresAt:b.access_expires_at as number}));}
   catch{return reply(422,{error:'request_unavailable',message:'the permission request could not be opened'});}
  }
  if(parts.length===3&&parts[0]==='permission-requests'&&parts[2]==='duplicate-check'&&method==='POST'){

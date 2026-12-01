@@ -291,6 +291,7 @@ export class MandateRegister {
     keyOf: (key: string) => string | undefined;
     /** §14b. The name a member's device signs for, which an assertion names. */
     relyingPartyId: string;
+    expectedOrigins?: readonly string[];
     now?: number;
   }): Mandate {
     const { mandate, signatures, assertions, keyOf, relyingPartyId } = input;
@@ -450,7 +451,8 @@ export class MandateRegister {
           bytes,
           signature !== undefined ? { signature } : { assertion: assertion! },
           pem,
-          relyingPartyId
+          relyingPartyId,
+          input.expectedOrigins
         );
       } catch {
         ok = false;

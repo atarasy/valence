@@ -10,7 +10,7 @@ Install the pinned dependencies with `bun install --frozen-lockfile`. Generate m
 
 No Neon, no Vercel, no `api-dev.vox.delivery`. `local.ts` runs the same store and the same HTTP surface as `deployment/entry.ts`, against a throwaway local PostgreSQL, with the peer address read off the TCP connection instead of Vercel's `x-vercel-forwarded-for` header.
 
-Prerequisites: Bun 1.2.19 (`curl -fsSL https://bun.sh/install.sh | bash -s -- bun-v1.2.19`; a newer Bun rewrites `bun.lock`), the four repositories (`valence`, `atarasy`, `ataraxia`, `vox`) cloned side by side in one parent directory, and PostgreSQL 16 or newer from Homebrew, running and reachable at a local address.
+Prerequisites: Bun 1.4.5 or a later compatible security release, the four repositories (`valence`, `atarasy`, `ataraxia`, `vox`) cloned side by side in one parent directory, and PostgreSQL 16 or newer from Homebrew, running and reachable at a local address.
 
 Make a private directory outside all four checkouts, in the same parent directory, for the files this section writes (a household's private key, a presenter credential's token). This README calls it `<parent>/private/`; on a walkthrough cloned into `~/ops01` that is `~/ops01/private`.
 
@@ -83,7 +83,7 @@ Tests: `ATARASY_TEST_POSTGRES_URL=<disposable local PostgreSQL> bun test local.t
 
 [Member recovery](MEMBER_RECOVERY.md) adds the authenticated two-participant recovery ceremony, durable pre-release log and trusted independent-notice delivery boundary for IOS-B20. No delivery provider is connected by the deployed entry.
 
-[Member host move](MEMBER_HOST_MOVE.md) adds exact source export, target import and read-back, native private-record re-encryption inputs, recovery-history transfer, target-origin WebAuthn attestation and signed source retirement for the local IOS-B21 boundary.
+[Member host move](MEMBER_HOST_MOVE.md) documents the hosted suspension and the local IOS-B21 exercise. Recovery remains in place while a cross-host trust design is pending.
 
 [Protected member refresh](MEMBER_REFRESH.md) adds an authenticated APNs subscription and trusted generic-wake delivery boundary for IOS-B22. Push payloads contain no household, presenter, offer, product, state or count; actual content remains a bounded foreground read.
 
@@ -97,7 +97,7 @@ Every unit checks out one pg connection, begins a transaction and locks the depl
 
 Results must be structured-cloneable. Captured map methods and iterators cannot operate after the callback ends. Exceptions, invalid output, database errors and payload-limit failures roll back. No callback or uncertain commit is retried automatically. The pool retains TLS verification defaults. Production integration must install an idle-pool error handler and Vercel pool lifecycle integration before serving requests.
 
-The initial foundation permits at most 10,000 engine rows, 16 MiB encoded state, 1 MiB per value and 10,000 staged writes per transaction. The snapshot is loaded in full and all work for one deployment is serialised. This is a development baseline, not an established capacity claim. Lock/statement limits are 5 seconds and idle-transaction timeout is 10 seconds; callbacks must only perform bounded local work and must not dispatch external effects. Administrative direct SQL is outside the writer fencing guarantee.
+The snapshot hard limits are 10,000 business rows, 16 MiB encoded business state, 1 MiB per value and 10,000 staged writes per transaction. Public business writes stop growing the snapshot above 9,000 rows or 15,000,000 bytes. Login, logout, recovery and leave have reserved headroom. Outstanding login challenges are capped at 256 per deployment. Admission counters use a separate bounded namespace and do not load the business snapshot. Private-node limits are documented in [PRIVATE_NODE.md](PRIVATE_NODE.md). The business snapshot is loaded in full and all work for one deployment is serialised. This is a development baseline, not an established capacity claim. Lock/statement limits are 5 seconds and idle-transaction timeout is 10 seconds; callbacks must only perform bounded local work and must not dispatch external effects. Administrative direct SQL is outside the writer fencing guarantee.
 
 ## Member persistence composition
 

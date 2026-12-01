@@ -75,6 +75,7 @@ export function openMandateCeremony(r: ReturnType<typeof memberRuntime>, policy:
         assertions: { [household]: assertion },
         keyOf: (key: string) => r.engine.publicKeyFor(key),
         relyingPartyId: policy.rpID,
+        expectedOrigins: [r.login.scope.origin, ...r.login.scope.androidAppOrigins],
       });
     },
   };

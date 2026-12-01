@@ -7,6 +7,8 @@ const base64url = /^[A-Za-z0-9_-]+$/;
 const maximumRevision = 9_007_199_254_740_991;
 // Base64 plus the fixed JSON envelope stays below the member HTTP profile's 20 KiB floor.
 const maximumCiphertextBytes = 12_288;
+export const privateNodeLimits = Object.freeze({ householdRecords: 64, householdIdentifiers: 192, householdBytes: 512 * 1024, deploymentRecords: 1000, deploymentBytes: 4 * 1024 * 1024 });
+export const privateNodeRetirements = 'private_node_retirements';
 
 export type PrivateNodeEnvelope = { profile: 'atarasy.private-node-record.1'; nonce: string; ciphertext: string };
 export type PrivateNodeRecord = { id: string; revision: number; updatedAt: number; envelope: PrivateNodeEnvelope };
@@ -20,6 +22,7 @@ export class PrivateNodeError extends Error {
 function unavailable(): never { throw new PrivateNodeError(404, 'private_record_unavailable'); }
 function invalid(): never { throw new PrivateNodeError(400, 'invalid_private_record'); }
 function conflict(): never { throw new PrivateNodeError(409, 'private_record_conflict'); }
+const recordBytes = (row: Stored) => Buffer.byteLength(JSON.stringify(row));
 // Exported for §14.3: leave sweeps `private_node_records` by this same digest,
 // rather than opening a second copy of this map (a Postgres map may be opened
 // only once per transaction; see `records.ts` and `store.ts`).
@@ -52,6 +55,7 @@ function importedRecord(value: unknown): PrivateNodeRecord {
 
 export function openPrivateNode(r: ReturnTypeMemberRuntime) {
   const rows = records<Stored>(r.path, 'private_node_records');
+  const retired = records<Record<string, number>>(r.path, privateNodeRetirements);
   function principal(token: string) {
     const session = r.authority.sessionPrincipal(token);
     if (!session) unavailable();
@@ -62,6 +66,26 @@ export function openPrivateNode(r: ReturnTypeMemberRuntime) {
     const session = principal(token), expectedOwner = owner(session.household), row = rows.get(storageKey(expectedOwner, id));
     if (!row || row.owner !== expectedOwner || row.id !== id) unavailable();
     return row;
+  }
+  function checkCapacity(ownerDigest: string, incoming: readonly Stored[], replaced?: Stored | null) {
+    const recordsAdded = incoming.length - (replaced ? 1 : 0);
+    const bytesAdded = incoming.reduce((bytes, row) => bytes + recordBytes(row), 0) - (replaced ? recordBytes(replaced) : 0);
+    let allRecords = 0, allBytes = 0, householdRecords = 0, householdBytes = 0;
+    rows.each(row => {
+      const bytes = recordBytes(row);
+      allRecords++;
+      allBytes += bytes;
+      if (row.owner === ownerDigest) {
+        householdRecords++;
+        householdBytes += bytes;
+      }
+    });
+    // Older deployments can reduce usage even if the existing store exceeds a new quota.
+    const householdIDs = householdRecords + Object.keys(retired.get(ownerDigest) ?? {}).length;
+    if ((recordsAdded > 0 && (allRecords + recordsAdded > privateNodeLimits.deploymentRecords || householdRecords + recordsAdded > privateNodeLimits.householdRecords || householdIDs + recordsAdded > privateNodeLimits.householdIdentifiers)) ||
+        (bytesAdded > 0 && (allBytes + bytesAdded > privateNodeLimits.deploymentBytes || householdBytes + bytesAdded > privateNodeLimits.householdBytes))) {
+      throw new PrivateNodeError(409, 'private_record_quota');
+    }
   }
   return {
     list(token: string) {
@@ -75,11 +99,24 @@ export function openPrivateNode(r: ReturnTypeMemberRuntime) {
     write(token: string, id: string, expectedRevision: unknown, supplied: unknown) {
       if (!uuid.test(id) || typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision > maximumRevision) invalid();
       const session = principal(token), expectedOwner = owner(session.household), key = storageKey(expectedOwner, id), current = rows.get(key), value = envelope(supplied);
+      if (Object.hasOwn(retired.get(expectedOwner) ?? {}, id)) conflict();
       if (current && (current.owner !== expectedOwner || current.id !== id)) unavailable();
       if ((current?.revision ?? 0) !== expectedRevision || expectedRevision === maximumRevision) conflict();
       const row: Stored = { owner: expectedOwner, id, revision: expectedRevision + 1, updatedAt: r.now(), ...value };
+      checkCapacity(expectedOwner, [row], current);
       rows.put(key, row);
       return view(row);
+    },
+    remove(token: string, id: string, expectedRevision: unknown) {
+      if (!uuid.test(id) || typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) invalid();
+      const expectedOwner = owner(principal(token).household), removals = retired.get(expectedOwner) ?? {};
+      if (removals[id] === expectedRevision) return;
+      const key = storageKey(expectedOwner, id), row = rows.get(key);
+      if (!row || row.owner !== expectedOwner || row.id !== id) unavailable();
+      if (row.revision !== expectedRevision) conflict();
+      // Keep only the revision so a delayed write or retry cannot resurrect a deleted record.
+      retired.put(expectedOwner, { ...removals, [id]: expectedRevision });
+      rows.delete(key);
     },
     importRows(token: string, supplied: unknown) {
       const session = principal(token);
@@ -87,12 +124,16 @@ export function openPrivateNode(r: ReturnTypeMemberRuntime) {
       const incoming = supplied.map(importedRecord);
       if (incoming.map(row => row.id).join(',') !== incoming.map(row => row.id).sort().join(',') || new Set(incoming.map(row => row.id)).size !== incoming.length) invalid();
       const expectedOwner = owner(session.household), held: PrivateNodeRecord[] = [];
+      const removals = retired.get(expectedOwner) ?? {};
+      if (incoming.some(row => Object.hasOwn(removals, row.id))) conflict();
       rows.each(row => { if (row.owner === expectedOwner) held.push(view(row)); }); held.sort((a, b) => a.id.localeCompare(b.id));
       if (held.length) {
         if (JSON.stringify(held) !== JSON.stringify(incoming)) conflict();
         return { imported: held.length, records: held };
       }
-      for (const value of incoming) rows.insert(storageKey(expectedOwner, value.id), { owner: expectedOwner, id: value.id, revision: value.revision, updatedAt: value.updatedAt, ...value.envelope });
+      const additions = incoming.map(({ envelope, ...fields }) => ({ owner: expectedOwner, ...fields, ...envelope }));
+      checkCapacity(expectedOwner, additions);
+      for (const row of additions) rows.insert(storageKey(expectedOwner, row.id), row);
       return { imported: incoming.length, records: incoming };
     },
   };

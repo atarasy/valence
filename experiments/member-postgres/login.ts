@@ -117,6 +117,9 @@ export function openVerifiedLogin(path: Records, authority: Authority, policy: P
       const id = randomUUID(), challenge = randomBytes(32).toString('base64url');
       db.transaction(() => {
         challenges.deleteWhere(v=>v.expires<=at);
+        let outstanding=0;
+        challenges.each(()=>{outstanding++;});
+        if(outstanding>=256)throw new Error('Login unavailable');
         challenges.insert(id,{id,challenge,expires:expiresAt});
       }).immediate();
       return { id, expiresAt, publicKey: { challenge, rpId: rpID, timeout: challengeLifetimeMs, userVerification: 'required' as const, allowCredentials: [] } };

@@ -38,6 +38,8 @@ This must run before the first deploy: the bundle refuses every request until it
 
 **2. Build** into a directory that does not exist yet. The build refuses an existing one.
 
+Install from the current `bun.lock` with Bun 1.4.5 or a later compatible security release before building. Run `bun install --frozen-lockfile` from this package. For the hosted move suspension and recovery review before rollout, see [MEMBER_HOST_MOVE.md](../MEMBER_HOST_MOVE.md).
+
 ```sh
 bun deployment/build.ts --target production /tmp/atarasy-api-<yyyymmdd-hhmm>
 test -s /tmp/atarasy-api-<yyyymmdd-hhmm>/api/index.js
@@ -45,13 +47,15 @@ test -s /tmp/atarasy-api-<yyyymmdd-hhmm>/api/index.js
 
 The line printed ends `(production, https://members.vox.delivery)`. A failed build leaves a directory without `api/index.js`, which deploys and answers 404 on every route, so do not skip the `test`.
 
-**3. Deploy** without linking inside the output directory, so the runtime manifest's inventory stays exact.
+**3. Stage the deployment** without linking inside the output directory, so the runtime manifest's inventory stays exact. Keep the existing domain on its current deployment while the new build runs.
 
 ```sh
-VERCEL_ORG_ID=team_jj6IfQQOAkn228T4uamrSFkh VERCEL_PROJECT_ID=prj_sxVkImnskRS6ExTRLYkWxWYnkBEg vercel deploy --prod /tmp/atarasy-api-<yyyymmdd-hhmm>
+VERCEL_ORG_ID=team_jj6IfQQOAkn228T4uamrSFkh VERCEL_PROJECT_ID=prj_sxVkImnskRS6ExTRLYkWxWYnkBEg vercel deploy --prod --skip-domain /tmp/atarasy-api-<yyyymmdd-hhmm>
 ```
 
-`members.vox.delivery` must already be attached to the project. The entry answers 403 to any other origin, so the `*.vercel.app` URL is not a check.
+`members.vox.delivery` must already be attached to the project. Verify the new deployment is ready in the intended project and region. Compare the uploaded manifest and bundle against the reviewed local artefact before promoting the deployment ID with `vercel promote <deployment-id> --scope voxtech`. Confirm in Vercel that the custom domain points to the new deployment.
+
+Requests to the direct `*.vercel.app` deployment URL receive 403 because the entry accepts only the configured origin. The commands below use the custom domain after promotion.
 
 **4. Check.**
 

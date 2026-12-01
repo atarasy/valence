@@ -349,9 +349,10 @@ describe("§14.2, question 56: a mandate that arrives by a move is a claim", () 
   test("signing the claim itself records it at the version it carries", async () => {
     // NOTE (mutation check, 2026-09-18): record_ignores_the_claims_version.
     const { engine } = makeEngine();
-    engine.mandates.importMandate(terms({ version: 3 }) as never);
+    const claim = terms({ version: 3 });
+    engine.mandates.importMandate(claim as never);
     const keyOf = (k: string) => engine.publicKeyFor(k);
-    engine.mandates.record({ ...signedBy(terms({ version: 3 })), keyOf });
+    engine.mandates.record({ ...signedBy(claim), keyOf });
     expect(engine.mandates.get(MANDATE)).toMatchObject({ version: 3 });
     expect(engine.mandates.claimFor(MANDATE)).toBeUndefined();
     const named = engine.createOffer(offerFor(MANDATE, "tea-a") as never);
