@@ -246,6 +246,11 @@ export function openMemberAuthority(path: Records, options: Options) {
         if (expiresAt <= at || expiresAt - at > maxSessionLifetimeMs) throw new Error('Invalid session expiry');
         const c = credentialState(credentialID) as { revoked: number; disabled: number } | null;
         if (!c || c.revoked !== 0 || c.disabled !== 0) throw new Error('Credential unavailable');
+        sessions.deleteWhere(row=>row.expires<=at||row.revoked!==0);
+        const active: {id:string; expires:number}[]=[];
+        sessions.each(row=>{if(row.credential===credentialID)active.push(row);});
+        active.sort((a,b)=>a.expires-b.expires);
+        for(const row of active.slice(0,Math.max(0,active.length-7)))sessions.delete(row.id);
         const id = randomUUID(), token = 'amr1_' + randomBytes(32).toString('base64url');
         sessions.insert(id,{id,digest:digest(token),credential:credentialID,expires:expiresAt,revoked:0});
         return { id, token, expiresAt };

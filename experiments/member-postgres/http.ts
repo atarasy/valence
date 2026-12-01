@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
-import { postgresStore,type Identity } from './store.ts';
+import { postgresStore,StoreError,type Identity } from './store.ts';
 import { memberRuntimeIdentity,type MemberRuntimeConfig } from './config.ts';
 import { memberRuntime } from './runtime.ts';
 import { openWithdrawalAuthorisations } from './withdrawal-authorisation.ts';
@@ -38,7 +38,7 @@ async function body(request:Request,max:number,timeout:number){
  try{return await Promise.race([(async()=>{const chunks:Uint8Array[]=[];let n=0;while(true){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;if(n>max)throw new Error('Body limit');chunks.push(value);}return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));})(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Body timeout')),timeout);})]);}
  finally{if(timer)clearTimeout(timer);void reader.cancel().catch(()=>{});}
 }
-export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input:MemberRuntimeConfig,now=Date.now){
+export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input:MemberRuntimeConfig,now=Date.now,{allowHostMoves=false}: {allowHostMoves?:boolean}={}){
  const identity=memberRuntimeIdentity(input),c=identity.config;
  if(deployment.environment!==c.environment||deployment.origin!==c.origin)throw new Error('Deployment scope mismatch');
  const unit=postgresStore(pool,deployment);
@@ -71,8 +71,12 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
     return {delivered};
    },
    async fetch(request:Request,context:{peer:string}):Promise<Response>{
-   const url=new URL(request.url),match=/^\/member\/operations\/([a-f0-9-]{36})(?:\/(submit|outcome|cancel))?$/.exec(url.pathname),prepare=url.pathname==='/member/statements/prepare',digital=url.pathname==='/member/decisions/prepare',withdrawal=url.pathname==='/member/withdrawals/prepare',mandate=/^\/member\/mandates\/(list|prepare|submit)$/.exec(url.pathname),mandateEffective=url.pathname==='/member/mandates/effective',mandateChanges=/^\/member\/mandates\/changes(?:\/([a-f0-9-]{36})(?:\/(prepare|submit|cancel))?)?$/.exec(url.pathname),permission=/^\/member\/permissions\/(list|revoke)$/.exec(url.pathname),permissionRequest=/^\/member\/permissions\/requests(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(?:\/(grant|cancel))?)?$/.exec(url.pathname),privateNode=/^\/member\/private-node\/records(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}))?$/.exec(url.pathname),recovery=/^\/member\/recovery(?:\/.*)?$/.test(url.pathname),hostMove=/^\/member\/host-move(?:\/.*)?$/.test(url.pathname),leave=/^\/member\/account\/leave(?:\/(prepare|submit))?$/.exec(url.pathname),accountExport=url.pathname==='/member/account/export',refresh=/^\/member\/refresh(?:\/(subscription|disable))?$/.exec(url.pathname),androidRefresh=/^\/member\/android-refresh(?:\/(subscription|disable))?$/.exec(url.pathname),member=prepare||digital||withdrawal||!!match||!!mandate||mandateEffective||!!mandateChanges||!!permission||!!permissionRequest||!!privateNode||recovery||hostMove||!!leave||accountExport||!!refresh||!!androidRefresh,presenter=/^\/presenter\/(self|configs|disclosures|export|permission-requests(?:\/[a-f0-9-]{36}\/duplicate-check)?|offers(\/[A-Za-z0-9_-]+(\/(present|delivery|recovery|carriage-quote|corrections|returns|deliberation))?)?)$/.test(url.pathname);
+   const url=new URL(request.url),match=/^\/member\/operations\/([a-f0-9-]{36})(?:\/(submit|outcome|cancel))?$/.exec(url.pathname),prepare=url.pathname==='/member/statements/prepare',digital=url.pathname==='/member/decisions/prepare',withdrawal=url.pathname==='/member/withdrawals/prepare',mandate=/^\/member\/mandates\/(list|prepare|submit)$/.exec(url.pathname),mandateEffective=url.pathname==='/member/mandates/effective',mandateChanges=/^\/member\/mandates\/changes(?:\/([a-f0-9-]{36})(?:\/(prepare|submit|cancel))?)?$/.exec(url.pathname),permission=/^\/member\/permissions\/(list|revoke)$/.exec(url.pathname),permissionRequest=/^\/member\/permissions\/requests(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(?:\/(grant|cancel))?)?$/.exec(url.pathname),privateNode=/^\/member\/private-node\/records(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})(?:\/(delete))?)?$/.exec(url.pathname),recovery=/^\/member\/recovery(?:\/.*)?$/.test(url.pathname),hostMove=/^\/member\/host-move(?:\/.*)?$/.test(url.pathname),leave=/^\/member\/account\/leave(?:\/(prepare|submit))?$/.exec(url.pathname),accountExport=url.pathname==='/member/account/export',refresh=/^\/member\/refresh(?:\/(subscription|disable))?$/.exec(url.pathname),androidRefresh=/^\/member\/android-refresh(?:\/(subscription|disable))?$/.exec(url.pathname),member=prepare||digital||withdrawal||!!match||!!mandate||mandateEffective||!!mandateChanges||!!permission||!!permissionRequest||!!privateNode||recovery||hostMove||!!leave||accountExport||!!refresh||!!androidRefresh,presenter=/^\/presenter\/(self|configs|disclosures|export|permission-requests(?:\/[a-f0-9-]{36}\/duplicate-check)?|offers(\/[A-Za-z0-9_-]+(\/(present|delivery|recovery|carriage-quote|corrections|returns|deliberation))?)?)$/.test(url.pathname);
    if(url.origin!==c.origin||url.username||url.password||url.hash||request.headers.has('cookie')||(request.headers.has('origin')&&request.headers.get('origin')!==c.origin)||['cross-site','same-site'].includes(request.headers.get('sec-fetch-site')??''))return json(403,'request_unavailable');
+   const cancelMove=hostMove&&request.method==='POST'
+    ? /^\/member\/host-move\/([a-f0-9-]{36})\/cancel$/.exec(url.pathname)
+    : null;
+   if(hostMove&&!allowHostMoves&&!cancelMove)return json(503,'host_move_suspended');
    // §13.2, question 55. A mandate identifier carries a colon and a full stop,
    // and a path may percent-encode either, so the segment filter admits them and
    // the read boundary decodes and checks the form. A filter of `[A-Za-z0-9_-]+`
@@ -87,9 +91,9 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
      binding(store);const budgets=store.map<{until:number;used:number}>('member_admission'),at=now();
      for(const [key,value]of budgets)if(value.until<=at)budgets.delete(key);
      const key=createHash('sha256').update(context.peer).digest('hex'),value=budgets.get(key)??{until:at+c.budgetWindowMs,used:0};
-     if(value.used>=c.maximumRequests)return false;if(!budgets.has(key)&&budgets.size>=c.maximumTrackedTokens)return false;
+     if(value.used>=c.maximumRequests)return false;if(!budgets.has(key)&&budgets.size>=Math.min(c.maximumTrackedTokens,500))return false;
      budgets.set(key,{...value,used:value.used+1});return true;
-    });if(!admitted)return json(429,'rate_limited');
+    },'admission');if(!admitted)return json(429,'rate_limited');
     let inputBody:unknown,bytes:string|undefined;
     if(request.method==='POST'){
      if(request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()!=='application/json')return json(400,'invalid_body');
@@ -97,6 +101,7 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
     }
     if(request.signal.aborted)return json(400,'request_aborted');
     const fixed=new Request(request.url,{method:request.method,headers:request.headers,...(bytes===undefined?{}:{body:bytes})});
+    const essential=!!leave||recovery||!!cancelMove||['/auth/logout','/auth/login/options','/auth/login/verify'].includes(url.pathname);
     const result=await unit.run(async store=>{
      binding(store);const r=memberRuntime(store,c,now);
      if(presenter)return presenterRequest(r,{quotes:r.quotes,deliveries:r.deliveries,registry:new Registry(store),recovery:new RecoveryRegister(store),approvals:new ApprovalDesk(store),permissions:new PermissionLedger(store)},fixed,inputBody);
@@ -104,13 +109,20 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
       if(url.search)return {status:404,body:JSON.stringify({error:'operation_unavailable'})};
       if(hostMove){
        const token=request.headers.get('authorization')?.match(/^Bearer (amr1_[A-Za-z0-9_-]{43})$/)?.[1];if(!token)return {status:401,body:JSON.stringify({error:'unauthorised'})};
-       const api=openMemberHostMove(r,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}),privateApi=openPrivateNode(r),recoveryApi=openMemberRecovery(r,{rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}),path=url.pathname;
+       const api=openMemberHostMove(r,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}),path=url.pathname;
+       if(cancelMove){
+        if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).length)throw new MemberHostMoveError(400,'invalid_host_move');
+        api.cancel(token,cancelMove[1]!);
+        return {status:204,body:''};
+       }
+       const privateApi=openPrivateNode(r);
        if(path==='/member/host-move/export'&&request.method==='POST'){
         if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).join(',')!=='targetOrigin')throw new MemberHostMoveError(400,'invalid_host_move');
         const who=r.authority.sessionPrincipal(token);if(!who)throw new MemberHostMoveError(404,'host_move_unavailable');
+        openMemberRecovery(r,{rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}).requireNoRecoveryTransfer(token);
         await r.engine.settleWhatOwesNothing(who.household);
         const node=exportNode(r.engine,new RecoveryRegister(store),new PermissionLedger(store),r.engine.mandates,r.deliveries,who.household,now(),r.quotes);
-        return {status:201,body:JSON.stringify(api.prepareExport(token,(inputBody as {targetOrigin:unknown}).targetOrigin,node,privateApi.list(token).records,recoveryApi.exportForMove(token)))};
+        return {status:201,body:JSON.stringify(api.prepareExport(token,(inputBody as {targetOrigin:unknown}).targetOrigin,node,privateApi.list(token).records))};
        }
        if(path==='/member/host-move/import'&&request.method==='POST'){
         if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).sort().join(',')!=='archive,digest,privateRecords')throw new MemberHostMoveError(400,'invalid_host_move');
@@ -125,7 +137,6 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
         const importResult=await imported.json() as {imported?:unknown;left_behind?:unknown};
         if(importResult.imported!==true||!Array.isArray(importResult.left_behind)||importResult.left_behind.length!==0)throw new MemberHostMoveError(409,'host_move_import_incomplete');
         privateApi.importRows(token,supplied.privateRecords);
-        recoveryApi.importForMove(token,decoded.archive.recovery);
         return {status:201,body:JSON.stringify(api.imported(token,decoded.archive,decoded.digest,nodeDigest(node),target.length))};
        }
        const importMatch=/^\/member\/host-move\/imports\/([A-Za-z0-9_-]{43})(?:\/(prepare|attest))?$/.exec(path);
@@ -155,7 +166,7 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
       if(leave){
        const token=request.headers.get('authorization')?.match(/^Bearer (amr1_[A-Za-z0-9_-]{43})$/)?.[1];if(!token)return {status:401,body:JSON.stringify({error:'unauthorised'})};
        const leaveCtx={engine:r.engine,recovery:new RecoveryRegister(store),permissions:new PermissionLedger(store),mandates:r.engine.mandates,deliveries:r.deliveries,approvals:new ApprovalDesk(store),quotes:r.quotes};
-       const api=openMemberLeave(r,leaveCtx,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}),action=leave[1];
+       const api=openMemberLeave(r,leaveCtx,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs,allowHostMoves}),action=leave[1];
        if(!action&&request.method==='GET')return {status:200,body:JSON.stringify(api.status(token))};
        if(action==='prepare'&&request.method==='POST'){
         if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).length)throw new MemberLeaveError(400,'invalid_leave');
@@ -197,17 +208,33 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
        if(path==='/member/recovery/requests'&&request.method==='GET')return {status:200,body:JSON.stringify(api.listRequests(token))};
        if(path==='/member/recovery/requests'&&request.method==='POST')return {status:201,body:JSON.stringify(api.createRequest(token,body))};
        if(path==='/member/recovery/log'&&request.method==='GET')return {status:200,body:JSON.stringify(api.log(token))};
-       const requestMatch=/^\/member\/recovery\/requests\/([a-f0-9-]{36})(?:\/(prepare|approve))?$/.exec(path);
-       if(requestMatch){const [,id,action]=requestMatch;if(!action&&request.method==='GET')return {status:200,body:JSON.stringify(api.readRequest(token,id!))};if(action==='prepare'&&request.method==='POST')return {status:200,body:JSON.stringify(api.prepareApproval(token,id!,body))};if(action==='approve'&&request.method==='POST')return {status:200,body:JSON.stringify(await api.approve(token,id!,body))};}
+       const requestMatch=/^\/member\/recovery\/requests\/([a-f0-9-]{36})(?:\/(prepare|approve|cancel\/prepare|cancel))?$/.exec(path);
+       if(requestMatch){
+        const [,id,action]=requestMatch;
+        if(!action&&request.method==='GET')return {status:200,body:JSON.stringify(api.readRequest(token,id!))};
+        if(action==='prepare'&&request.method==='POST')return {status:200,body:JSON.stringify(api.prepareApproval(token,id!,body))};
+        if(action==='approve'&&request.method==='POST')return {status:200,body:JSON.stringify(await api.approve(token,id!,body))};
+        if(action==='cancel/prepare'&&request.method==='POST'){
+         if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)throw new MemberRecoveryError(400,'invalid_recovery');
+         return {status:200,body:JSON.stringify(api.prepareCancellation(token,id!))};
+        }
+        if(action==='cancel'&&request.method==='POST')return {status:200,body:JSON.stringify(await api.cancel(token,id!,body))};
+       }
        return {status:405,body:JSON.stringify({error:'method_not_allowed'})};
       }
       if(privateNode){
-       const id=privateNode[1];
+       const [,id,action]=privateNode;
        if(!id&&request.method!=='GET')return {status:405,body:JSON.stringify({error:'method_not_allowed'})};
        const token=request.headers.get('authorization')?.match(/^Bearer (amr1_[A-Za-z0-9_-]{43})$/)?.[1];
        if(!token)return {status:401,body:JSON.stringify({error:'unauthorised'})};
        const api=openPrivateNode(r);
        if(!id)return {status:200,body:JSON.stringify(api.list(token))};
+       if(action==='delete'){
+        if(request.method!=='POST')return {status:405,body:JSON.stringify({error:'method_not_allowed'})};
+        if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).join(',')!=='expectedRevision')throw new PrivateNodeError(400,'invalid_private_record');
+        api.remove(token,id,(inputBody as {expectedRevision:unknown}).expectedRevision);
+        return {status:204,body:''};
+       }
        if(request.method==='GET')return {status:200,body:JSON.stringify(api.read(token,id))};
        if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).sort().join(',')!=='envelope,expectedRevision')throw new PrivateNodeError(400,'invalid_private_record');
        const supplied=inputBody as {expectedRevision:unknown;envelope:unknown};
@@ -312,7 +339,7 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
      },next:createApp(r.engine,hub)});
      const reply=await memberTransport({...r,read,admit:async()=>true,maxBodyBytes:c.maximumBodyBytes})(fixed,context);
      return {status:reply.status,body:await reply.text()};
-    });
+    },essential?'essential':'member');
     // The signature above already committed. Presenting the review proposal
     // is attempted in its own transaction, after that commit, so a failure
     // here can never roll a member's signed mandate back; see the comment at
@@ -351,7 +378,7 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
     }
     if(Buffer.byteLength(result.body)>(hostMove?8_000_000:1_048_576))return json(503,'response_unavailable');
     return new Response(result.status===204?null:result.body,{status:result.status,headers:{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'}});
-   }catch(error){if(androidRefresh&&error instanceof MemberAndroidRefreshError)return json(error.status,error.code);if(refresh&&error instanceof MemberRefreshError)return json(error.status,error.code);if(hostMove&&error instanceof MemberHostMoveError)return json(error.status,error.code);if((recovery||hostMove)&&error instanceof MemberRecoveryError)return json(error.status,error.code);if(privateNode&&error instanceof PrivateNodeError)return json(error.status,error.code);if(leave&&error instanceof MemberLeaveError)return jsonLeave(error.status,error.code,error.blockers);if((mandateChanges||leave)&&error instanceof ValenceError)return json(error.status,error.code);return json((error as Error).message==='PostgreSQL writer fenced'||/^[A-Z0-9]{5}$/.test((error as {code?:string}).code??'')?503:member?404:503,'request_unavailable');}finally{pending--;}
+   }catch(error){if(androidRefresh&&error instanceof MemberAndroidRefreshError)return json(error.status,error.code);if(refresh&&error instanceof MemberRefreshError)return json(error.status,error.code);if(hostMove&&error instanceof MemberHostMoveError)return json(error.status,error.code);if((recovery||hostMove)&&error instanceof MemberRecoveryError)return json(error.status,error.code);if(privateNode&&error instanceof PrivateNodeError)return json(error.status,error.code);if(leave&&error instanceof MemberLeaveError)return jsonLeave(error.status,error.code,error.blockers);if((mandateChanges||leave)&&error instanceof ValenceError)return json(error.status,error.code);return json(error instanceof StoreError||/^[A-Z0-9]{5}$/.test((error as {code?:string}).code??'')?503:member?404:503,'request_unavailable');}finally{pending--;}
   }
  };
 }

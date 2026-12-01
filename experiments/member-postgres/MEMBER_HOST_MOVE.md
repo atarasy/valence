@@ -1,13 +1,17 @@
 # Member host move
 
-The authenticated member surface implements a local IOS-B21 host-move protocol. The source exports the current `NodeExport`, blind private-node records and the member recovery projection as one exact byte archive. The target validates the engine archive and its dependencies, preserves private record identities and revisions, imports completed recovery history, and refuses a move with an unresolved recovery ceremony. An engine import that reports any `left_behind` offer is rolled back because source authority cannot end while money remains tied to that host.
+Development and production deployments suspend member-facing host move. The export, import and retirement endpoints return `503 host_move_suspended`. Existing members can still export their own account, use the normal recovery ceremony, leave when eligible, and cancel an abandoned move with `POST /member/host-move/:id/cancel` and an empty JSON object. Cancellation requires the owning household's session.
 
-Private records are never decrypted by either host. The native member decrypts each source envelope and seals the same bytes for the configured target environment with a fresh nonce. The target accepts only the same ordered record identities, revisions and update times. The source remains usable after a corrupt archive, mismatched private record, incomplete engine import or any target failure.
+## Recovery containment
 
-An import receipt alone cannot retire the source. After durable target read-back, the target opens a WebAuthn ceremony bound to that exact receipt. Its resulting assertion names the target origin and relying party. The source verifies that proof against the household credential it already holds, then opens a second source-origin retirement ceremony bound to the complete target attestation. Successful retirement revokes every source credential and session for the household while retaining the source records as history.
+An archive carried by a member cannot transfer host shares, recovery configurations, history or keys. The receiving runtime rejects archives with non-empty recovery sections before processing any other record. A source household with an active recovery configuration or unresolved recovery request needs an operator-assisted transition. Recovery keys on a receiving host must be registered with the owner's normal passkey proof.
 
-The archive carries recovery configuration, completed or cancelled requests, owner logs and the public recovery keys they depend on. Pending or approved recovery refuses export. Recovery material is transported inside the authenticated archive but is not additionally wrapped to a target-host key; the member device is therefore part of this local transfer boundary.
+Before re-enabling hosted moves, require authenticated source and target hosts, recipient-bound confidential transport for host-share material, and independently authenticated recovery keys. The isolated integration test enables the non-recovery move ceremony directly to exercise its data and retirement rules. A production opt-in needs a separate trust design and release decision.
 
-## Limits
+If a previous hosted build allowed these routes, use restricted access to check which artifact was live and review historical export/import metadata. Identify affected recovery epochs and verify any keys established by import against the owner's independent proof. If exposure is established, rotate affected recovery material with the household and assess re-encryption of historical ciphertext. Keep archive bodies, host shares and keys out of incident logs and reports.
 
-The integration suite provisions the same synthetic household key at two HTTPS origins to exercise the protocol. A real target still needs a supported cross-origin platform-passkey enrolment or migration path, trusted target configuration and stable operator routing. No deployed target directory, live device ceremony or routing switch is claimed by these tests.
+## Trusted test flow
+
+The source returns a `NodeExport` and opaque private-node records, with an empty recovery section. There is one live move per household, and a draft expires after the configured ceremony lifetime. The target validates the engine archive and dependencies and rolls back any import that leaves an active offer behind. The member re-encrypts private envelopes for the target and supplies matching IDs, revisions and timestamps.
+
+After the target has persisted its records, it issues a WebAuthn proof of the exact receipt. The source checks that proof and requires a second source-origin assertion before revoking access there. The tests provision the same synthetic credential at two HTTPS origins. A real device enrolment/migration flow needs separate validation.

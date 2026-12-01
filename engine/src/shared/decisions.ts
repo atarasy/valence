@@ -227,13 +227,17 @@ export function verifyAssertion(
   bytes: Buffer,
   assertion: Assertion,
   publicKeyPem: string,
-  relyingPartyId: string
+  relyingPartyId: string,
+  expectedOrigins?: readonly string[]
 ): boolean {
   try {
     const clientData = Buffer.from(assertion.client_data_json, "base64");
     const parsed = JSON.parse(clientData.toString("utf8")) as {
       type?: unknown;
       challenge?: unknown;
+      origin?: unknown;
+      crossOrigin?: unknown;
+      topOrigin?: unknown;
     };
     // The challenge is what was agreed to. An assertion whose challenge is
     // anything else is a person confirming something this is not.
@@ -242,6 +246,10 @@ export function verifyAssertion(
     // replayed here would be a person proving they made a key, not that they
     // agreed to this.
     if (parsed.type !== "webauthn.get") return false;
+    if (expectedOrigins && (
+      typeof parsed.origin !== "string" || !expectedOrigins.includes(parsed.origin) ||
+      (parsed.crossOrigin !== undefined && parsed.crossOrigin !== false) || parsed.topOrigin !== undefined
+    )) return false;
     const authenticatorData = Buffer.from(assertion.authenticator_data, "base64");
     // The first 32 bytes name the site the assertion was made for. Until
     // 2026-09-11 nothing told an engine its own name, so this was not read.
@@ -291,9 +299,10 @@ export function verifyPersonal(
   bytes: Buffer,
   sent: PersonalSignature,
   publicKeyPem: string,
-  relyingPartyId: string
+  relyingPartyId: string,
+  expectedOrigins?: readonly string[]
 ): boolean {
   return "signature" in sent
     ? verifyBy(publicKeyPem, bytes, Buffer.from(sent.signature, "base64"))
-    : verifyAssertion(bytes, sent.assertion, publicKeyPem, relyingPartyId);
+    : verifyAssertion(bytes, sent.assertion, publicKeyPem, relyingPartyId, expectedOrigins);
 }

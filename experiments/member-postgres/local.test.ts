@@ -52,6 +52,16 @@ test('the local server refuses to start against a non-local database',async()=>{
  await expect(startLocalServer()).rejects.toThrow('127.0.0.1');
 });
 
+test('the local guard validates the effective PostgreSQL destination',()=>{
+ for(const address of [
+  'postgres://127.0.0.1/db?host=remote.invalid',
+  'postgres://127.0.0.1/db?hostaddr=192.0.2.1',
+  'postgres:///db',
+ ])expect(()=>assertLocalDatabaseUrl(address)).toThrow('non-local database');
+ expect(()=>assertLocalDatabaseUrl('postgres://127.0.0.1/db')).not.toThrow();
+ expect(()=>assertLocalDatabaseUrl('postgres://localhost/db?host=%2Ftmp%2Ffixture-socket')).not.toThrow();
+});
+
 test('the local server answers /presenter/self 401 without a token and 200 with the issued one',async()=>{
  const url=process.env.ATARASY_TEST_POSTGRES_URL;
  if(!url)throw new Error('Explicit ATARASY_TEST_POSTGRES_URL required; tests do not use application credentials');

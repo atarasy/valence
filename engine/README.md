@@ -33,12 +33,12 @@ Two things, and no others.
    supplies. One was found on the first pass and is recorded below.
 
 It holds everything in memory by default, has no authentication and no identity
-root. Do not deploy it.
+root. The standalone launcher binds to `127.0.0.1` for trusted local use. Keep raw reference routes off public ingress.
 
 Setting `METER_BASE_URL` swaps the in-memory ledger for `MeterLedger`, which
 speaks Meter's `authorize`, `commit` and `release` endpoints. That path has been
 exercised against a stand-in reproducing Meter's measured behaviour, and never
-against Meter itself.
+against Meter itself. With `VALENCE_DB` set, the adapter stores its reservation metadata in the same SQLite database. Run one engine writer per database. Reconcile externally outstanding holds recorded before this storage change against the Meter ledger before resuming settlement.
 
 ## Running
 
@@ -56,13 +56,11 @@ to start without one.
 
 ```
 cd engine
+bun install --frozen-lockfile
 bun test
 ```
 
-No arguments and nothing to seed; this is `bun:test` running the specs under
-`src/` in memory. There is no committed lockfile in this directory, so
-`bun install` here resolves against whatever the pinned Bun version's registry
-holds at install time rather than a fixed set of versions.
+`bun:test` runs the engine tests with synthetic state. The frozen install uses the versions recorded in `bun.lock`.
 
 ## Running the conformance suites
 

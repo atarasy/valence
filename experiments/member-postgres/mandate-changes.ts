@@ -31,6 +31,7 @@ function equalMandate(a: Mandate, b: Mandate): boolean {
 export function openMandateChanges(r: ReturnType<typeof memberRuntime>, policy: { rpID: string }) {
   const rows = records<StoredChange>(r.path, 'member_mandate_changes');
   const now = r.now;
+  const expectedOrigins = [r.login.scope.origin, ...r.login.scope.androidAppOrigins];
 
   function session(token: string) {
     const value = r.authority.sessionPrincipal(token);
@@ -134,12 +135,12 @@ export function openMandateChanges(r: ReturnType<typeof memberRuntime>, policy: 
       if (row.state !== 'pending' || !row.requiredSigners.includes(who.household)) throw notFound('Mandate change unavailable');
       if (row.assertions[who.household] === undefined) {
         const pem = r.engine.publicKeyFor(who.household);
-        if (!pem || !verifyPersonal(canonicalMandate(row.mandate, policy.rpID), { assertion }, pem, policy.rpID)) throw unprocessable('bad_signature', 'Invalid mandate signature');
+        if (!pem || !verifyPersonal(canonicalMandate(row.mandate, policy.rpID), { assertion }, pem, policy.rpID, expectedOrigins)) throw unprocessable('bad_signature', 'Invalid mandate signature');
         row.assertions[who.household] = structuredClone(assertion);
         row.updatedAt = now();
       }
       if (row.requiredSigners.every((key) => row.assertions[key] !== undefined)) {
-        r.engine.mandates.record({ mandate: row.mandate, signatures: {}, assertions: row.assertions, keyOf: (key) => r.engine.publicKeyFor(key), relyingPartyId: policy.rpID, now: now() });
+        r.engine.mandates.record({ mandate: row.mandate, signatures: {}, assertions: row.assertions, keyOf: (key) => r.engine.publicKeyFor(key), relyingPartyId: policy.rpID, expectedOrigins, now: now() });
         row.state = 'effective'; row.updatedAt = now();
       }
       rows.put(row.id, row);

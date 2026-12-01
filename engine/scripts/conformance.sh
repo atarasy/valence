@@ -20,6 +20,10 @@ else
   TESTS="$HOME/Documents/GitHub/ataraxia/tests"
 fi
 PORT="${PORT:-8788}"
+if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65235 )); then
+  echo "PORT must be between 1 and 65235" >&2
+  exit 1
+fi
 BASE="http://localhost:${PORT}"
 
 # Four servers listen, on PORT and the next three hundreds. A stray listener on
@@ -39,10 +43,35 @@ if [ ! -d "$TESTS" ]; then
   exit 1
 fi
 
+# These PIDs belong to this run. An unrelated listener may have reused a port.
+run_dir="$(mktemp -d "${TMPDIR:-/tmp}/valence-conformance.XXXXXXXX")"
+children=()
+cleanup() {
+  local pid
+  jobs -p > "$run_dir/jobs"
+  for pid in "${children[@]-}"; do
+    # Bash's job table identifies children that still belong to this shell.
+    if [[ -n "$pid" ]] && grep -Fqx "$pid" "$run_dir/jobs"; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "${children[@]-}"; do
+    if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
+  done
+  rm -f "$run_dir/jobs" "$run_dir/combined.log" "$run_dir/second.log" "$run_dir/engine.log" "$run_dir/hub.log"
+  rmdir "$run_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'exit 141' PIPE
+
 cd "$HERE"
-PORT="$PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
-  bun src/server.ts &
+env -i PATH="$PATH" PORT="$PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+  bun --no-env-file src/server.ts > "$run_dir/combined.log" 2>&1 &
 SERVER_PID=$!
+children+=("$SERVER_PID")
 
 # A second host, so `exit/` has somewhere to move a node to. Clause 61 says a
 # member can move an entire node, and a suite with one host can only check that
@@ -53,9 +82,10 @@ SECOND="http://localhost:${SECOND_PORT}"
 # so a mandate version signed for the first does not verify there, which is
 # what a move makes a household do again.
 SECOND_RP_ID="second.conformance.example"
-PORT="$SECOND_PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID="$SECOND_RP_ID" VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
-  bun src/server.ts &
+env -i PATH="$PATH" PORT="$SECOND_PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID="$SECOND_RP_ID" VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+  bun --no-env-file src/server.ts > "$run_dir/second.log" 2>&1 &
 SECOND_PID=$!
+children+=("$SECOND_PID")
 
 # §13.1. Two more servers, each presenting one role, so the suites can ask what
 # a hub alone and an engine alone answer for. Without them the split is real in
@@ -76,56 +106,31 @@ REPORT_TOKEN="$(openssl rand -hex 32)"
 # it does not own. The URL is known before either starts, and the engine only
 # calls it when an offer needs a protection, so the order of these two lines
 # does not matter.
-PORT="$ENGINE_ONLY_PORT" VALENCE_ROLES=engine VALENCE_HUB_URL="$HUB_ONLY" VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
-  bun src/server.ts &
+env -i PATH="$PATH" PORT="$ENGINE_ONLY_PORT" VALENCE_ROLES=engine VALENCE_HUB_URL="$HUB_ONLY" VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+  bun --no-env-file src/server.ts > "$run_dir/engine.log" 2>&1 &
 ENGINE_ONLY_PID=$!
+children+=("$ENGINE_ONLY_PID")
 
-PORT="$HUB_ONLY_PORT" VALENCE_ROLES=hub VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
-  bun src/server.ts &
+env -i PATH="$PATH" PORT="$HUB_ONLY_PORT" VALENCE_ROLES=hub VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+  bun --no-env-file src/server.ts > "$run_dir/hub.log" 2>&1 &
 HUB_ONLY_PID=$!
-# PIPE matters: piping this script into `tail` kills it before an EXIT-only
-# trap runs, and the server outlives the run and blocks the next one.
-cleanup() {
-  # Killing $SERVER_PID alone is not enough. `bun run` forks a child the trap
-  # cannot see, and a pipeline into `tail` kills this script by SIGPIPE before
-  # an EXIT-only trap fires. Either way the server outlives the run and the
-  # next run refuses to start, which reads as a broken suite rather than a
-  # stale process. So the port is what gets cleared, not a remembered pid.
-  #
-  # Under `pipefail` an `lsof` that finds nothing returns 1, which is the
-  # ordinary case once the kill above has worked, and `set -e` then terminates
-  # the shell from inside this trap. (It is NOT that a trap's return status
-  # becomes the script's status; bash does not do that, and an earlier version
-  # of this comment said so wrongly.) Measured 2026-09-09: the script exited 1
-  # on every clean run from the commit that added this loop, and mutate.sh
-  # reads that status, so its SURVIVED branch could not fire and a mutation
-  # caught by nothing was reported as though it had been caught. `set -e` also
-  # abandoned the loop on its first iteration, so the second port was never
-  # swept here. Hence `|| true` on the pipeline and an explicit success below.
-  kill "$SERVER_PID" 2>/dev/null || true
-  kill "${SECOND_PID:-0}" 2>/dev/null || true
-  kill "${ENGINE_ONLY_PID:-0}" 2>/dev/null || true
-  kill "${HUB_ONLY_PID:-0}" 2>/dev/null || true
-  for p in "${PORT}" "$((PORT + 100))" "$((PORT + 200))" "$((PORT + 300))"; do
-    { lsof -ti ":${p}" 2>/dev/null || true; } | while read -r pid; do
-      kill "$pid" 2>/dev/null || true
-    done
+children+=("$HUB_ONLY_PID")
+ready() {
+  local pid="$1" port="$2" log="$3" attempt
+  for ((attempt=0; attempt<50; attempt++)); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    if grep -Fqx "valence-engine listening on http://127.0.0.1:$port" "$log"; then return 0; fi
+    sleep 0.1
   done
-  return 0
+  echo "Fixture child did not bind port $port" >&2
+  return 1
 }
-trap cleanup EXIT INT TERM HUP PIPE
+ready "$SERVER_PID" "$PORT" "$run_dir/combined.log"
+ready "$SECOND_PID" "$SECOND_PORT" "$run_dir/second.log"
+ready "$ENGINE_ONLY_PID" "$ENGINE_ONLY_PORT" "$run_dir/engine.log"
+ready "$HUB_ONLY_PID" "$HUB_ONLY_PORT" "$run_dir/hub.log"
 
-for _ in $(seq 1 50); do
-  if curl -fsS -o /dev/null "$BASE/offers?household=probe" 2>/dev/null; then break; fi
-  sleep 0.1
-done
-
-for _ in $(seq 1 50); do
-  if curl -fsS -o /dev/null "$SECOND/offers?household=probe" 2>/dev/null; then break; fi
-  sleep 0.1
-done
-
-SEED_OUT="$(BASE="$BASE" bun scripts/seed.ts)"
+SEED_OUT="$(env -i PATH="$PATH" BASE="$BASE" bun --no-env-file scripts/seed.ts)"
 EDGE="$(printf '%s\n' "$SEED_OUT" | sed -n 1p)"
 MANDATE_KEY="$(printf '%s\n' "$SEED_OUT" | sed -n 2p)"
 SEED_KEYS="$(printf '%s\n' "$SEED_OUT" | sed -n 3p)"
@@ -149,15 +154,17 @@ CATALOGUE_TAMPER_STATUS="$(printf '%s\n' "$SEED_OUT" | sed -n 15p)"
 # The receiving host needs the same catalogue, or an imported offer names a
 # config version it has never seen.
 # The same keys on the second host, or nothing that moved there would verify.
-SEED_KEYS="$SEED_KEYS" VALENCE_RP_ID="$SECOND_RP_ID" BASE="$SECOND" bun scripts/seed.ts > /dev/null
+env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" VALENCE_RP_ID="$SECOND_RP_ID" BASE="$SECOND" bun --no-env-file scripts/seed.ts > /dev/null
 # §13.1. The role-split pair is seeded as one implementation across two
 # parties: the presenter's writes go to the engine, the person's to the hub.
 # Without this the roles suite can only ask who answers, never whether the
 # answer has anything behind it.
-SEED_KEYS="$SEED_KEYS" BASE="$ENGINE_ONLY" HUB_BASE="$HUB_ONLY" bun scripts/seed.ts > /dev/null \
+env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" BASE="$ENGINE_ONLY" HUB_BASE="$HUB_ONLY" bun --no-env-file scripts/seed.ts > /dev/null \
   || echo "the role-split pair could not be seeded; roles/ will say so" >&2
 
 cd "$TESTS"
+read -r -a suites <<< "${SUITES:-absence floor silence lineage opacity binding machine exit approval permissions registry roles merchant-exit disclosure}"
+env -i PATH="$PATH" \
 VALENCE_BASE_URL="$BASE" \
 VALENCE_CONFIG_VERSION="cfg-conformance" \
 VALENCE_HOUSEHOLD="$SEED_HOUSEHOLD" \
@@ -190,4 +197,4 @@ VALENCE_PRICES_LATER='{"tea-a":9900,"tea-b":900,"coffee-a":1500,"miso-a":700,"no
 VALENCE_CONFIG_VERSION_NAMED="$NAMED_CONFIG_VERSION" \
 VALENCE_PRODUCT_NAMED="$NAMED_PRODUCT" \
 VALENCE_CATALOGUE_TAMPER_STATUS="$CATALOGUE_TAMPER_STATUS" \
-  bun test ${SUITES:-absence floor silence lineage opacity binding machine exit approval permissions registry roles merchant-exit disclosure}
+  bun --no-env-file test "${suites[@]}"

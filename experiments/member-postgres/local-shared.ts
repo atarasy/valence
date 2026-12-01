@@ -1,3 +1,4 @@
+import { parse } from 'pg-connection-string';
 import type { Identity } from './store.ts';
 import type { MemberRuntimeConfig } from './config.ts';
 import baseConfig from './deployment/config.json';
@@ -13,9 +14,11 @@ export function assertLocalDatabaseUrl(connectionString:string):void {
  let url:URL;
  try{url=new URL(connectionString);}catch{throw new Error('LOCAL_DATABASE_URL is not a valid connection string');}
  if(url.protocol!=='postgres:'&&url.protocol!=='postgresql:')throw new Error('LOCAL_DATABASE_URL must be a postgres:// connection string');
- const hostParam=url.searchParams.get('host'),isUnixSocket=typeof hostParam==='string'&&hostParam.startsWith('/');
- const isLoopbackHost=['127.0.0.1','localhost','::1','[::1]',''].includes(url.hostname);
- if(!isUnixSocket&&!isLoopbackHost)throw new Error('LOCAL_DATABASE_URL must point at 127.0.0.1, localhost, ::1 or a unix socket; refusing a non-local database so this can never reach Neon');
+ // The guard must check the same destination that pg uses, including query options.
+ const {host,hostaddr}=parse(url.toString()) as ReturnType<typeof parse>&{hostaddr?:string};
+ const isUnixSocket=!!host&&host.startsWith('/')&&!host.includes(',');
+ const isLoopbackHost=!!host&&['127.0.0.1','localhost','::1','[::1]'].includes(host);
+ if(hostaddr||(!isUnixSocket&&!isLoopbackHost))throw new Error('LOCAL_DATABASE_URL must explicitly point at 127.0.0.1, localhost, ::1 or a Unix socket; refusing a non-local database');
 }
 
 /** PORT, or 8788 if unset. Both local entry points read the same variable, so a credential issued against one port cannot silently bind to a server running on another. */

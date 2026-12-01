@@ -38,9 +38,9 @@ const loginResponseAt=(pair:{privateKey:any},credential:string,user:string,chall
 // The invited member has not registered a passkey, so it has no household yet
 // (§13.2, question 55): a household that is a key is adopted, not assigned.
 beforeAll(()=>migrateDatabase(url));afterAll(async()=>{for(const id of ids){await pool.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1',[id]);await pool.query('DELETE FROM atarasy_member.control WHERE id=$1',[id]);}await pool.end();});
-async function setup(overrides:Partial<MemberRuntimeConfig>={}){
+async function setup(overrides:Partial<MemberRuntimeConfig>={},allowHostMoves=false){
  const identity:Identity={id:'http_'+randomUUID().replaceAll('-',''),environment:'test',origin:config.origin,epoch:1};ids.push(identity.id);await initialiseDeployment(pool,identity);
- const c={...config,...overrides},unit=postgresStore(pool,identity),app=await openPostgresMemberHTTP(pool,identity,c,now);
+ const c={...config,...overrides},unit=postgresStore(pool,identity),app=await openPostgresMemberHTTP(pool,identity,c,now,{allowHostMoves});
  const dir=mkdtempSync(join(tmpdir(),'postgres-http-')),path=join(dir,'fixture.sqlite');let seeded:Awaited<ReturnType<typeof seedUnified>>;
  try{seeded=await seedUnified(path);const db=new Database(path,{readonly:true});try{
  const rows=db.query('SELECT namespace,k,v FROM atomic_rows ORDER BY rowid').all() as {namespace:string;k:string;v:string}[];
@@ -108,6 +108,8 @@ test('member mandate changes read the effective version and wait for every prior
  const addSigner={...first,co_signers:[coSigner],version:first.version+1,lapses_at:first.lapses_at-1};
  const prepared=await (await s.send('/member/mandates/changes',{mandate:addSigner})).json();
  expect(prepared).toMatchObject({before:first,mandate:addSigner,requiredSigners:[s.input.house],signedBy:[],state:'pending'});
+ const foreign=engineAssertion(loginResponseAt(s.pair,s.input.credential,s.user,prepared.publicKey.challenge,10,'https://foreign.unit.example',s.c.rpID));
+ expect((await s.send('/member/mandates/changes/'+prepared.id+'/submit',{assertion:foreign})).status).toBe(422);
  const memberProof=engineAssertion(loginResponse(s.pair,s.input.credential,s.user,prepared.publicKey.challenge,10));
  const tightened=await (await s.send('/member/mandates/changes/'+prepared.id+'/submit',{assertion:memberProof})).json();
  expect(tightened).toMatchObject({state:'effective',signedBy:[s.input.house]});
@@ -671,6 +673,30 @@ test('permission grant and request outcome roll back together after database fai
 });
 
 const privateEnvelope=(byte:number)=>({profile:'atarasy.private-node-record.1',nonce:Buffer.alloc(12,byte).toString('base64url'),ciphertext:Buffer.alloc(48,byte).toString('base64url')});
+test('a household at its private-record quota can remove a record and another household still writes',async()=>{
+ const s=await setup(),other=await enrollFreshHousehold(s,'private-quota-peer');
+ const {owner,privateNodeLimits}=await import('./private-node.ts');
+ const ownerDigest=owner(s.input.house),id=randomUUID();
+ await s.unit.run(store=>{
+  const rows=store.map('private_node_records');
+  for(let i=0;i<privateNodeLimits.householdRecords;i++){
+   const key=i===0?id:randomUUID();
+   rows.set(ownerDigest+':'+key,{owner:ownerDigest,id:key,revision:1,updatedAt:now(),...privateEnvelope(1)});
+  }
+ });
+ const path='/member/private-node/records/'+randomUUID(),fresh={expectedRevision:0,envelope:privateEnvelope(2)};
+ const refused=await s.send(path,fresh);
+ expect(refused.status).toBe(409);
+ expect(await refused.json()).toEqual({error:'private_record_quota'});
+ expect((await s.send(path,fresh,other.token)).status).toBe(200);
+ const remove='/member/private-node/records/'+id+'/delete';
+ expect((await s.send(remove,{expectedRevision:1},other.token)).status).toBe(404);
+ expect((await s.send(remove,{expectedRevision:2})).status).toBe(409);
+ expect((await s.send(remove,{expectedRevision:1})).status).toBe(204);
+ expect((await s.send(remove,{expectedRevision:1})).status).toBe(204);
+ expect((await s.send('/member/private-node/records/'+id,fresh)).status).toBe(409);
+ expect((await s.send(path,fresh)).status).toBe(200);
+});
 test('private node retains only opaque versioned envelopes with compare-and-swap readback',async()=>{
  const s=await setup(),id=randomUUID(),path='/member/private-node/records/'+id,key=Buffer.alloc(32,37),clear=Buffer.from('Synthetic private purchase and note; never host plaintext.'),encrypt=(revision:number,byte:number)=>{const nonce=Buffer.alloc(12,byte),cipher=createCipheriv('aes-256-gcm',key,nonce);cipher.setAAD(Buffer.from(JSON.stringify(['atarasy.private-node-record.1',s.c.environment,s.c.origin,s.input.house,id,String(revision)])));const ciphertext=Buffer.concat([cipher.update(clear),cipher.final(),cipher.getAuthTag()]);return {profile:'atarasy.private-node-record.1',nonce:nonce.toString('base64url'),ciphertext:ciphertext.toString('base64url')};},first=encrypt(1,7),second=encrypt(2,8);
  const created=await s.send(path,{expectedRevision:0,envelope:first});expect(created.status).toBe(200);expect(created.headers.get('cache-control')).toBe('no-store');
@@ -711,21 +737,14 @@ test('private node write rolls back on database failure and succeeds on exact re
  expect((await s.send(path,{expectedRevision:0,envelope:privateEnvelope(10)})).status).toBe(200);
 });
 
-test('member host move imports equivalent records before a signed retirement ends old access',async()=>{
- const source=await setup(),targetOrigin='https://target.example',targetConfig={...source.c,origin:targetOrigin,rpID:'target.example'},targetIdentity:Identity={id:'http_'+randomUUID().replaceAll('-',''),environment:'test',origin:targetOrigin,epoch:1};
+test('a trusted host move carries household records without recovery material before signed retirement',async()=>{
+ const source=await setup({},true),targetOrigin='https://target.example',targetConfig={...source.c,origin:targetOrigin,rpID:'target.example'},targetIdentity:Identity={id:'http_'+randomUUID().replaceAll('-',''),environment:'test',origin:targetOrigin,epoch:1};
  ids.push(targetIdentity.id);await initialiseDeployment(pool,targetIdentity);
- const targetUnit=postgresStore(pool,targetIdentity),targetApp=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now);
+ const targetUnit=postgresStore(pool,targetIdentity),targetApp=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now,{allowHostMoves:true});
  const envelope={profile:'atarasy.private-node-record.1',nonce:randomBytes(12).toString('base64url'),ciphertext:randomBytes(48).toString('base64url')};
  expect((await source.send('/member/private-node/records/55555555-5555-4555-8555-555555555555',{expectedRevision:0,envelope})).status).toBe(200);
  const {PermissionLedger}=await import('../../engine/src/hub/permissions.ts');
  await source.unit.run(store=>{const ledger=new PermissionLedger(store),action=ledger.openAction({household:source.input.house,describes:'Portable permission',expiresAt:now()+60000});ledger.grant({household:source.input.house,grantee:'portable-reader',scope:['duplicate_check'],purpose:'Portable purpose',expires_at:now()+50000,asked_from:action.id,now:now()});});
- const recoverer=(await setup()).input.house,recoveryPublicKey=Buffer.concat([Buffer.from([4]),randomBytes(64)]).toString('base64url'),recoveryKeyDigest=createHash('sha256').update(JSON.stringify(['atarasy.member-recovery-key.1',recoveryPublicKey])).digest('base64url'),recoveryID=randomUUID(),noticeID=randomUUID(),recoveryAt=now()-10,recoveryMaterial={keyDigest:randomBytes(32).toString('base64url'),hostShare:randomBytes(64).toString('base64url'),recovererPacket:randomBytes(128).toString('base64url'),noticeChannel:'anc1_'+randomBytes(32).toString('base64url')};
- await source.unit.run(store=>{
-  store.map('member_recovery_keys').set(recoverer,{household:recoverer,publicKey:recoveryPublicKey,updatedAt:recoveryAt});
-  store.map('member_recovery_configurations').set(source.input.house,{owner:source.input.house,recoverer,recovererKeyDigest:recoveryKeyDigest,...recoveryMaterial,epoch:1,createdAt:recoveryAt,updatedAt:recoveryAt});
-  store.map('member_recovery_requests').set(recoveryID,{id:recoveryID,owner:source.input.house,recoverer,epoch:1,requesterPublicKey:Buffer.concat([Buffer.from([4]),randomBytes(64)]).toString('base64url'),...recoveryMaterial,state:'completed',release:randomBytes(128).toString('base64url'),noticeID,noticeReceipt:'portable-notice-receipt',createdAt:recoveryAt,updatedAt:recoveryAt+1});
-  store.map('member_recovery_logs').set(noticeID,{id:noticeID,owner:source.input.house,recovery:recoveryID,recoverer,state:'completed',occurredAt:recoveryAt,deliveredAt:recoveryAt+1,receipt:'portable-notice-receipt'});
- });
  const dependencyNames=['identities','root_endorsed','configs','disclosures','registry_entries','registry_keys'];
  const dependencies=await source.unit.run(store=>dependencyNames.map(namespace=>[namespace,[...store.map<unknown>(namespace)].map(([key,value])=>[key,structuredClone(value)] as const)] as const));
  await targetUnit.run(store=>{for(const [namespace,entries]of dependencies){const map=store.map(namespace);for(const [key,value]of entries)map.set(key,value);}});
@@ -751,10 +770,10 @@ test('member host move imports equivalent records before a signed retirement end
  expect(await(await targetSend('/member/host-move/import',{archive:prepared.archive,digest:prepared.digest,privateRecords:movedPrivate})).json()).toEqual(receipt);
  const importProofReview=await(await targetSend('/member/host-move/imports/'+prepared.digest+'/prepare',{})).json(),targetAssertion=loginResponseAt(source.pair,source.input.credential,source.user,importProofReview.publicKey.challenge,2,targetOrigin,targetConfig.rpID);
  const attestation=await(await targetSend('/member/host-move/imports/'+prepared.digest+'/attest',{preparation:importProofReview.id,assertion:targetAssertion})).json();expect(attestation).toMatchObject({profile:'atarasy.member-host-import-attestation.1',receipt,proof:{credential:source.input.credential}});
- const restartedTarget=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now),restartSend=(path:string)=>restartedTarget.fetch(targetRequest(path),{peer:'move-target-restart'});
+ const restartedTarget=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now,{allowHostMoves:true}),restartSend=(path:string)=>restartedTarget.fetch(targetRequest(path),{peer:'move-target-restart'});
  expect(await(await restartSend('/member/host-move/imports/'+prepared.digest)).json()).toEqual(receipt);expect((await restartSend('/member/private-node/records')).status).toBe(200);
  const sourcePermissions=await(await source.send('/member/permissions/list')).json(),targetPermissions=await(await targetSend('/member/permissions/list')).json();expect(targetPermissions.permissions).toEqual(sourcePermissions.permissions);
- for(const path of ['/member/recovery/configuration','/member/recovery/requests','/member/recovery/log'])expect(await(await targetSend(path)).json()).toEqual(await(await source.send(path)).json());
+ expect(archive.recovery).toEqual({profile:'atarasy.member-recovery-move.1',keys:[],configurations:[],requests:[],logs:[]});
  const targetRecords=await(await targetSend('/member/private-node/records')).json();expect(targetRecords.records).toEqual(movedPrivate);
  const sourceOffers=await(await source.send('/offers?household='+encodeURIComponent(source.input.house)+'&presenter=merchant-1')).json(),targetOffers=await(await targetSend('/offers?household='+encodeURIComponent(source.input.house)+'&presenter=merchant-1')).json();expect(targetOffers).toEqual(sourceOffers);
  expect((await source.send('/member/host-move/'+prepared.id+'/retirement/prepare',{attestation:{...attestation,receipt:{...receipt,importedAt:receipt.importedAt+1}}})).status).toBe(404);
@@ -765,16 +784,28 @@ test('member host move imports equivalent records before a signed retirement end
  expect((await source.send('/auth/session')).status).toBe(401);expect((await targetSend('/auth/session')).status).toBe(200);expect((await targetSend('/member/private-node/records')).status).toBe(200);
 });
 
+test('host moves are suspended by default and an owned old draft can be cancelled',async()=>{
+ const s=await setup(),id=randomUUID(),targetOrigin='https://target.example';
+ await s.unit.run(store=>{store.map('member_host_moves').set(id,{id,household:s.input.house,state:'prepared',createdAt:now()});});
+ const blocked=await s.send('/member/host-move/export',{targetOrigin});
+ expect(blocked.status).toBe(503);
+ expect(await blocked.json()).toEqual({error:'host_move_suspended'});
+ expect((await s.send('/member/host-move/import',{})).status).toBe(503);
+ expect((await s.send('/member/host-move/'+id+'/cancel',{})).status).toBe(204);
+ expect(await s.unit.run(store=>store.map('member_host_moves').has(id))).toBe(false);
+ expect((await s.send('/auth/session')).status).toBe(200);
+});
+
 test('host move refuses while recovery is unresolved and keeps source authority',async()=>{
- const source=await setup(),id=randomUUID(),recoverer=(await setup()).input.house;
+ const source=await setup({},true),id=randomUUID(),recoverer=(await setup()).input.house;
  await source.unit.run(store=>{store.map('member_recovery_requests').set(id,{id,owner:source.input.house,recoverer,epoch:1,requesterPublicKey:Buffer.concat([Buffer.from([4]),randomBytes(64)]).toString('base64url'),hostShare:randomBytes(64).toString('base64url'),recovererPacket:randomBytes(128).toString('base64url'),keyDigest:randomBytes(32).toString('base64url'),noticeChannel:'anc1_'+randomBytes(32).toString('base64url'),state:'pending',release:null,noticeID:null,noticeReceipt:null,createdAt:now(),updatedAt:now()});});
  const refused=await source.send('/member/host-move/export',{targetOrigin:'https://target.example'});expect(refused.status).toBe(409);expect(await refused.json()).toEqual({error:'recovery_move_pending'});expect((await source.send('/auth/session')).status).toBe(200);
 });
 test('host move rolls back a target import that would leave an active offer behind',async()=>{
- const source=await setup(),targetOrigin='https://target.example',targetConfig={...source.c,origin:targetOrigin,rpID:'target.example'},targetIdentity:Identity={id:'http_'+randomUUID().replaceAll('-',''),environment:'test',origin:targetOrigin,epoch:1};ids.push(targetIdentity.id);await initialiseDeployment(pool,targetIdentity);
+ const source=await setup({},true),targetOrigin='https://target.example',targetConfig={...source.c,origin:targetOrigin,rpID:'target.example'},targetIdentity:Identity={id:'http_'+randomUUID().replaceAll('-',''),environment:'test',origin:targetOrigin,epoch:1};ids.push(targetIdentity.id);await initialiseDeployment(pool,targetIdentity);
  const targetUnit=postgresStore(pool,targetIdentity),dependencyNames=['identities','root_endorsed','configs','disclosures','registry_entries','registry_keys'],dependencies=await source.unit.run(store=>dependencyNames.map(namespace=>[namespace,[...store.map<unknown>(namespace)].map(([key,value])=>[key,structuredClone(value)] as const)] as const));
  await targetUnit.run(store=>{for(const [namespace,entries]of dependencies){const map=store.map(namespace);for(const [key,value]of entries)map.set(key,value);}});
- const targetGrant=await targetUnit.run(store=>{const r=memberRuntime(store,targetConfig,now);r.authority.provisionUnclaimedPrincipal('moving-active-member',['merchant-1']);r.authority.registerCredential(source.input.credential,'moving-active-member');r.login.provisionVerifiedPasskey(source.input.credential,coseOf(source.pair),1,source.user);r.authority.markCredentialProven(source.input.credential);r.authority.adoptHousehold('moving-active-member',source.input.credential);return r.authority.createSessionAfterVerification(source.input.credential,now()+90000);}),targetApp=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now);
+ const targetGrant=await targetUnit.run(store=>{const r=memberRuntime(store,targetConfig,now);r.authority.provisionUnclaimedPrincipal('moving-active-member',['merchant-1']);r.authority.registerCredential(source.input.credential,'moving-active-member');r.login.provisionVerifiedPasskey(source.input.credential,coseOf(source.pair),1,source.user);r.authority.markCredentialProven(source.input.credential);r.authority.adoptHousehold('moving-active-member',source.input.credential);return r.authority.createSessionAfterVerification(source.input.credential,now()+90000);}),targetApp=await openPostgresMemberHTTP(pool,targetIdentity,targetConfig,now,{allowHostMoves:true});
  const prepared=await(await source.send('/member/host-move/export',{targetOrigin})).json(),reply=await targetApp.fetch(new Request(targetOrigin+'/member/host-move/import',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+targetGrant.token},body:JSON.stringify({archive:prepared.archive,digest:prepared.digest,privateRecords:[]})}),{peer:'active-move-target'});
  expect(reply.status).toBe(409);expect(await reply.json()).toEqual({error:'host_move_import_incomplete'});expect((await source.send('/auth/session')).status).toBe(200);
  expect(await targetUnit.run(store=>({offers:store.map('offers').size,imports:store.map('member_host_imports').size}))).toEqual({offers:0,imports:0});
@@ -1018,10 +1049,10 @@ test('§14.3: an unexpired uncommitted operation, a pending mandate change and a
  const withRecoveryRequest=await (await s.send('/member/account/leave',undefined,d.token)).json();
  expect(withRecoveryRequest.blockers).toEqual([{kind:'recovery_request_pending',id:'request-1'}]);
  await s.unit.run(store=>{store.map<any>('member_recovery_requests').delete('request-1');});
- // Named as another household's recoverer in this service's own recovery.
+ // A nomination alone does not create a role the recipient has accepted.
  await s.unit.run(store=>{store.map<any>('member_recovery_configurations').set('someone-else',{owner:'someone-else',recoverer:d.household,recovererKeyDigest:'r',keyDigest:'k',hostShare:'h',recovererPacket:'p',noticeChannel:'anc1_x',epoch:1,createdAt:now(),updatedAt:now()});});
  const asRecoverer=await (await s.send('/member/account/leave',undefined,d.token)).json();
- expect(asRecoverer.blockers).toEqual([{kind:'recoverer',id:'someone-else'}]);
+ expect(asRecoverer.blockers).toEqual([]);
  await s.unit.run(store=>{store.map<any>('member_recovery_configurations').delete('someone-else');});
  expect((await (await s.send('/member/account/leave',undefined,d.token)).json()).blockers).toEqual([]);
 });

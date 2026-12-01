@@ -11,6 +11,8 @@ const savepoints=new WeakMap<Store,<T>(fn:()=>T)=>T>();
 export class StoreError extends Error {}
 export function storeSavepoint<T>(store:Store,fn:()=>T):T {const save=savepoints.get(store);if(!save)throw new StoreError('Unknown PostgreSQL capability');return save(fn);}
 type Row = {namespace:string; key:string; value:string};
+type Workload = 'default' | 'admission' | 'member' | 'essential';
+const admissionNamespace='member_admission';
 const validName = (s:string) => typeof s==='string' && /^[a-z][a-z0-9_]{0,63}$/.test(s);
 function identity(input:Identity) {
  const p=Object.freeze(structuredClone(input)),originURL=new URL(p.origin);
@@ -41,9 +43,15 @@ export async function initialiseDeployment(pool:Pool,input:Identity) {
 export function postgresStore(pool:Pool,input:Identity) {
  const p=identity(input);
  return {
-  async run<T>(work:(store:Store)=>Promise<T>|T):Promise<T> {
+  async run<T>(work:(store:Store)=>Promise<T>|T,workload:Workload='default'):Promise<T> {
    const c=await pool.connect();let active=false,broken=false;
    const check=()=>{if(!active)throw new StoreError('PostgreSQL scope ended');};
+   const admission=workload==='admission';
+   const selected=admission?'namespace IN (\'member_config\',\'member_admission\')':'namespace <> \'member_admission\'';
+   const capacity=async()=>{
+    const {rows:[s]}=await c.query<{n:number;bytes:string}>(`SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected}`,[p.id]);
+    return {n:s!.n,bytes:Number(s!.bytes)};
+   };
    try {
     await c.query('BEGIN');
     await c.query("SET LOCAL lock_timeout='5s'");
@@ -52,9 +60,9 @@ export function postgresStore(pool:Pool,input:Identity) {
     const {rows:controls}=await c.query('SELECT environment,origin,epoch,enabled FROM atarasy_member.control WHERE id=$1 FOR UPDATE',[p.id]);
     const control=controls[0];
     if(!control||control.environment!==p.environment||control.origin!==p.origin||control.epoch!==p.epoch||!control.enabled)throw new StoreError('PostgreSQL writer fenced');
-    const bounds=await c.query('SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1',[p.id]);
-    if(bounds.rows[0].n>10000||Number(bounds.rows[0].bytes)>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
-    const {rows}=await c.query<Row>('SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 ORDER BY ordinal',[p.id]);
+    const before=await capacity();
+    if(before.n>10000||before.bytes>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
+    const {rows}=await c.query<Row>(`SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected} ORDER BY ordinal`,[p.id]);
     const snapshots=new Map<string,Map<string,string>>();
     for(const r of rows){let map=snapshots.get(r.namespace);if(!map){map=new Map();snapshots.set(r.namespace,map);}map.set(r.key,r.value);}
     const liveMaps:Map<string,unknown>[]=[];
@@ -63,6 +71,7 @@ export function postgresStore(pool:Pool,input:Identity) {
     const store:Store={
      map<V>(namespace:string):Map<string,V> {
       check();if(!validName(namespace)||used.has(namespace))throw new StoreError('Invalid or duplicate PostgreSQL map');used.add(namespace);
+      if(admission?namespace!=='member_config'&&namespace!==admissionNamespace:namespace===admissionNamespace)throw new StoreError('PostgreSQL map outside workload');
       const map=new Map<string,V>();for(const [key,value]of snapshots.get(namespace)??[])map.set(key,JSON.parse(value));
       liveMaps.push(map);
       let proxy:Map<string,V>;
@@ -91,8 +100,13 @@ export function postgresStore(pool:Pool,input:Identity) {
      else if(operation.kind==='delete')await c.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace=$2 AND key=$3',[p.id,operation.namespace,operation.key]);
      else await c.query('INSERT INTO atarasy_member.engine_rows (deployment,namespace,key,value) VALUES ($1,$2,$3,$4) ON CONFLICT (deployment,namespace,key) DO UPDATE SET value=EXCLUDED.value',[p.id,operation.namespace,operation.key,operation.value]);
     }
-    const after=await c.query('SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1',[p.id]);
-    if(after.rows[0].n>10000||Number(after.rows[0].bytes)>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
+    if(operations.length){
+     const after=await capacity();
+     if(after.n>10000||after.bytes>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
+     // Leave room for admission rows in snapshots and for recovery/leave when ordinary writes stop.
+     const limit=workload==='member'?{n:9000,bytes:15_000_000}:workload==='essential'?{n:9500,bytes:16_646_144}:undefined;
+     if(limit&&((after.n>limit.n&&after.n>before.n)||(after.bytes>limit.bytes&&after.bytes>before.bytes)))throw new StoreError('PostgreSQL member capacity');
+    }
     await c.query('COMMIT');return result;
    }catch(error){active=false;try{await c.query('ROLLBACK');}catch{broken=true;}throw error;}
    finally{active=false;c.release(broken);}
