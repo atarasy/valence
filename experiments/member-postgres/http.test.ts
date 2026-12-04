@@ -20,6 +20,8 @@ import {fixtureTime} from '../member-transactions/atomic-fixture.ts';
 import {syntheticAuthenticator} from '../member-login/fixtures/authenticator.ts';
 import {MERCHANT_PAIR} from '../../engine/test/helpers.ts';
 import {canonicalCorrection} from '../../engine/src/shared/correction.ts';
+import {canonicalDisclosure,disclosureKey} from '../../engine/src/shared/disclosure.ts';
+import {captureDeployment} from './operational-snapshot.ts';
 // Since 2026-09-23 the first sign-in whose assertion verifies adopts the household
 // (member-adoption.ts), so a fixture that signed in reads what was adopted rather than adopting it.
 const adoptedAtSignIn=(r:ReturnType<typeof memberRuntime>,credential:string)=>{
@@ -922,9 +924,9 @@ test('question 70: a household reads its own settled offer\'s corrections receip
  });
  expect((await s.send(path,undefined,foreign.token)).status).toBe(404);
 });
-async function enrollFreshHousehold(s:Awaited<ReturnType<typeof setup>>,principal:string){
+async function enrollFreshHousehold(s:Awaited<ReturnType<typeof setup>>,principal:string,presenters:string[]=[]){
  const key=syntheticAuthenticator();
- await s.unit.run(store=>{const r=memberRuntime(store,s.c,now);r.authority.provisionUnclaimedPrincipal(principal,[]);});
+ await s.unit.run(store=>{const r=memberRuntime(store,s.c,now);r.authority.provisionUnclaimedPrincipal(principal,presenters);});
  const invitation=await s.unit.run(store=>memberRuntime(store,s.c,now).enrollment.issueInvitation(principal));
  const enrolled=await (await s.send('/auth/enrollment/options',{invitation:invitation.token})).json();
  const registered=await s.send('/auth/enrollment/verify',{id:enrolled.id,response:key.register(enrolled.publicKey.challenge,s.c.origin,s.c.rpID)});
@@ -1076,3 +1078,122 @@ test('clause 43: a member exports its own node in full, another household sees n
  expect(submitted.status).toBe(200);
  expect((await s.send('/member/account/export',undefined,a.token)).status).toBe(401);
 },60000);
+
+test('signed disclosure reaches only the authorised household and remains frozen through settlement', async () => {
+ const s = await setup();
+ const other = await enrollFreshHousehold(s, 'synthetic-other-shopper', ['merchant-1']);
+ expect((await s.send('/auth/session', undefined, other.token)).status).toBe(200);
+ const login = await (await s.send('/auth/login/options', {})).json();
+ const session = await s.send('/auth/login/verify', {
+  id: login.id, response: loginResponse(s.pair, s.input.credential, s.user, login.publicKey.challenge, 2),
+ });
+ expect(session.status).toBe(200);
+ const owner = (await session.json()).token as string;
+ const presenter = await s.unit.run(store =>
+  presenterCredentials(memberRuntime(store, s.c, now)).issue('merchant-1', 'Synthetic presenter', now()).token
+ );
+ const product = 'boundary-review-tea';
+ const template = await s.unit.run(store =>
+  memberRuntime(store, s.c, now).engine.configsForPresenter('merchant-1')[0]!.products['tea-0']!
+ );
+ const catalogue = {version: 'boundary-review-cfg', presenter: 'merchant-1', products: {[product]: template}};
+ expect((await s.send('/presenter/configs', {...catalogue, signature: signConfig(catalogue)}, presenter)).status).toBe(201);
+ const standing = {
+  merchant: 'maker-a', product: null, version: 'boundary-standing-1',
+  items: [{label: 'Delivery', value: 'Synthetic delivery terms'}, {label: 'Support', value: 'Synthetic support terms'}],
+ };
+ const productTerms = {
+  merchant: 'maker-a', product, version: 'boundary-product-1',
+  items: [{label: 'Handling', value: 'Synthetic product terms'}],
+ };
+ function signed<T extends Parameters<typeof canonicalDisclosure>[0]>(document: T) {
+  return {...document, signature: sign(null, canonicalDisclosure(document), MERCHANT_PAIR.privateKey).toString('base64')};
+ }
+ const initial = [signed(standing), signed(productTerms)];
+ for (const disclosure of initial) {
+  expect((await s.send('/presenter/disclosures', disclosure, presenter)).status).toBe(201);
+ }
+ const created = await s.send('/presenter/offers', {
+  binding: 'digital', household: s.input.house, purpose: 'replenish', config_version: catalogue.version,
+  expires_at: fixtureTime + 3600000, mandate: s.input.mandate, price_band: null, giver: null,
+  candidates: [{product, quantity: 1, predicted_conversion: null, is_exploration: true, given_by: null}],
+ }, presenter);
+ expect(created.status).toBe(201);
+ const offer = await created.json() as {id: string; candidates: {id: string}[]};
+ const candidate = offer.candidates[0]!.id;
+ const seller = '/presenter/offers/' + offer.id;
+ expect((await s.send(seller + '/carriage-quote', {carriage: 550}, presenter)).status).toBe(201);
+ expect((await s.send(seller + '/present', {}, presenter)).status).toBe(200);
+ expect((await s.send(seller + '/deliberation', {
+  per_candidate: {[candidate]: {alternatives: ['Use existing tea'], argument_against: 'The cupboard may be full.'}},
+  excluded: [],
+ }, presenter)).status).toBe(201);
+ const ownerPath = '/offers/' + offer.id;
+ async function verifyFrozen(path: string) {
+  const response = await s.send(path, undefined, owner);
+  expect(response.status).toBe(200);
+  const { disclosures } = await response.json() as {disclosures: typeof initial};
+  expect(disclosures).toHaveLength(2);
+  for (const block of initial) expect(disclosures).toContainEqual(expect.objectContaining(block));
+ }
+ await verifyFrozen(ownerPath);
+ await verifyFrozen(ownerPath + '/approval');
+ expect((await s.send(ownerPath + '/approval', undefined, other.token)).status).toBe(404);
+ expect((await s.send(ownerPath + '/approval', undefined, '')).status).toBe(401);
+ const replacement = signed({
+  ...standing, version: 'boundary-standing-2', items: [{label: 'Delivery', value: 'Synthetic revised terms'}],
+ });
+ expect((await s.send('/presenter/disclosures', replacement, presenter)).status).toBe(201);
+ await verifyFrozen(ownerPath + '/approval');
+ const review = await s.send('/member/decisions/prepare', {
+  offer: offer.id, decisions: [{candidate, valence: 'kept', kept_as: 'self'}],
+ }, owner);
+ expect(review.status).toBe(200);
+ const prepared = await review.json();
+ expect(prepared.review.carriage).toBe(550);
+ const committed = await s.send('/member/operations/' + prepared.operationID + '/submit', {
+  assertion: loginResponse(s.pair, s.input.credential, s.user, prepared.publicKey.challenge, 3),
+ }, owner);
+ expect(committed.status).toBe(200);
+ expect((await committed.json()).operationState).toBe('committed');
+ await s.unit.run(store => memberRuntime(store, s.c, now).engine.settle(offer.id, now()));
+ const result = await s.send(ownerPath + '/settlement', undefined, owner);
+ expect(result.status).toBe(200);
+ expect(await result.json()).toMatchObject({offer: offer.id, payer: s.input.house, charged: 1200});
+ expect((await s.send(ownerPath + '/settlement', undefined, other.token)).status).toBe(404);
+ await verifyFrozen(ownerPath);
+});
+
+test('PostgreSQL keeps product disclosure keys distinct from existing standing disclosure keys', async () => {
+ const s = await setup();
+ const logical = disclosureKey('maker-a', 'fixture-product');
+ const ordinary = JSON.stringify(logical);
+ const initial = await s.unit.run(store => store.map('disclosures').get('maker-a'));
+ expect(initial).toBeDefined();
+ await s.unit.run(store => {
+  const disclosures = store.map('disclosures');
+  disclosures.set(logical, {fixture: 'product'});
+  disclosures.set(ordinary, {fixture: 'ordinary'});
+ });
+ const snapshot = await captureDeployment(pool, s.identity);
+ expect(snapshot.rows).toContainEqual({namespace: 'postgres_product_disclosures', key: ordinary, value: JSON.stringify({fixture: 'product'})});
+ expect(snapshot.rows).toContainEqual({namespace: 'disclosures', key: ordinary, value: JSON.stringify({fixture: 'ordinary'})});
+ await s.unit.run(store => {
+  const disclosures = store.map('disclosures');
+  expect(disclosures.get('maker-a')).toEqual(initial);
+  expect(disclosures.get(ordinary)).toEqual({fixture: 'ordinary'});
+  expect(disclosures.get(logical)).toEqual({fixture: 'product'});
+  expect(disclosures.delete(logical)).toBe(true);
+ });
+ await s.unit.run(store => {
+  const disclosures = store.map('disclosures');
+  expect(disclosures.has(logical)).toBe(false);
+  expect(disclosures.has(ordinary)).toBe(true);
+  disclosures.set(logical, {fixture: 'restored'});
+  disclosures.clear();
+ });
+ await s.unit.run(store => {
+  expect(store.map('disclosures').size).toBe(0);
+  expect(store.map('configs').size).toBeGreaterThan(0);
+ });
+});
