@@ -13,6 +13,21 @@ export function storeSavepoint<T>(store:Store,fn:()=>T):T {const save=savepoints
 type Row = {namespace:string; key:string; value:string};
 type Workload = 'default' | 'admission' | 'member' | 'essential';
 const admissionNamespace='member_admission';
+// PostgreSQL text cannot hold the separator used by product disclosure keys.
+const disclosuresNamespace='disclosures', productDisclosureRows='postgres_product_disclosures';
+function storageKey(namespace:string,key:string):[string,string] {
+ if(namespace===disclosuresNamespace&&key.includes('\0'))
+  return [productDisclosureRows,JSON.stringify(key)];
+ return [namespace,key];
+}
+function logicalKey(namespace:string,key:string):[string,string] {
+ if(namespace!==productDisclosureRows)return [namespace,key];
+ let decoded:unknown;
+ try{decoded=JSON.parse(key);}catch{throw new StoreError('Invalid PostgreSQL product disclosure key');}
+ if(typeof decoded!=='string'||!decoded.includes('\0')||JSON.stringify(decoded)!==key)
+  throw new StoreError('Invalid PostgreSQL product disclosure key');
+ return [disclosuresNamespace,decoded];
+}
 const validName = (s:string) => typeof s==='string' && /^[a-z][a-z0-9_]{0,63}$/.test(s);
 function identity(input:Identity) {
  const p=Object.freeze(structuredClone(input)),originURL=new URL(p.origin);
@@ -64,13 +79,18 @@ export function postgresStore(pool:Pool,input:Identity) {
     if(before.n>10000||before.bytes>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
     const {rows}=await c.query<Row>(`SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected} ORDER BY ordinal`,[p.id]);
     const snapshots=new Map<string,Map<string,string>>();
-    for(const r of rows){let map=snapshots.get(r.namespace);if(!map){map=new Map();snapshots.set(r.namespace,map);}map.set(r.key,r.value);}
+    for(const r of rows){
+     const [namespace,key]=logicalKey(r.namespace,r.key);
+     let map=snapshots.get(namespace);
+     if(!map){map=new Map();snapshots.set(namespace,map);}
+     map.set(key,r.value);
+    }
     const liveMaps:Map<string,unknown>[]=[];
     const used=new Set<string>(),operations:({kind:'set';namespace:string;key:string;value:string}|{kind:'delete';namespace:string;key:string}|{kind:'clear';namespace:string})[]=[];
     active=true;
     const store:Store={
      map<V>(namespace:string):Map<string,V> {
-      check();if(!validName(namespace)||used.has(namespace))throw new StoreError('Invalid or duplicate PostgreSQL map');used.add(namespace);
+      check();if(!validName(namespace)||namespace===productDisclosureRows||used.has(namespace))throw new StoreError('Invalid or duplicate PostgreSQL map');used.add(namespace);
       if(admission?namespace!=='member_config'&&namespace!==admissionNamespace:namespace===admissionNamespace)throw new StoreError('PostgreSQL map outside workload');
       const map=new Map<string,V>();for(const [key,value]of snapshots.get(namespace)??[])map.set(key,JSON.parse(value));
       liveMaps.push(map);
@@ -96,9 +116,14 @@ export function postgresStore(pool:Pool,input:Identity) {
     });
     const result=structuredClone(await work(store));active=false;savepoints.delete(store);
     for(const operation of operations){
-     if(operation.kind==='clear')await c.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace=$2',[p.id,operation.namespace]);
-     else if(operation.kind==='delete')await c.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace=$2 AND key=$3',[p.id,operation.namespace,operation.key]);
-     else await c.query('INSERT INTO atarasy_member.engine_rows (deployment,namespace,key,value) VALUES ($1,$2,$3,$4) ON CONFLICT (deployment,namespace,key) DO UPDATE SET value=EXCLUDED.value',[p.id,operation.namespace,operation.key,operation.value]);
+     if(operation.kind==='clear'){
+      const namespaces=operation.namespace===disclosuresNamespace?[disclosuresNamespace,productDisclosureRows]:[operation.namespace];
+      await c.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace=ANY($2::text[])',[p.id,namespaces]);
+      continue;
+     }
+     const [namespace,key]=storageKey(operation.namespace,operation.key);
+     if(operation.kind==='delete')await c.query('DELETE FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace=$2 AND key=$3',[p.id,namespace,key]);
+     else await c.query('INSERT INTO atarasy_member.engine_rows (deployment,namespace,key,value) VALUES ($1,$2,$3,$4) ON CONFLICT (deployment,namespace,key) DO UPDATE SET value=EXCLUDED.value',[p.id,namespace,key,operation.value]);
     }
     if(operations.length){
      const after=await capacity();
