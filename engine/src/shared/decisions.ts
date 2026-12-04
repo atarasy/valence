@@ -277,9 +277,10 @@ export function verifyDecisionAssertion(
   decisions: DecisionInput[],
   assertion: Assertion,
   publicKeyPem: string,
-  relyingPartyId: string
+  relyingPartyId: string,
+  expectedOrigins: readonly string[] = [`https://${relyingPartyId}`]
 ): boolean {
-  return verifyAssertion(canonicalDecisions(offerId, decisions), assertion, publicKeyPem, relyingPartyId);
+  return verifyAssertion(canonicalDecisions(offerId, decisions), assertion, publicKeyPem, relyingPartyId, expectedOrigins);
 }
 
 /**

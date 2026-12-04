@@ -45,12 +45,19 @@ against Meter itself. With `VALENCE_DB` set, the adapter stores its reservation 
 ```
 cd engine
 bun install
-VALENCE_EXPLORATION_RATE=0.2 VALENCE_RECOVERY_GRACE_DAYS=3 VALENCE_RP_ID=localhost bun run src/server.ts
+VALENCE_EXPLORATION_RATE=0.2 VALENCE_RECOVERY_GRACE_DAYS=3 VALENCE_RP_ID=localhost \
+  VALENCE_WEBAUTHN_ORIGINS=http://localhost:8790 bun run src/server.ts
 ```
 
 The rate has no default. §5 of the specification publishes no recommended
 figure, and a default here would become one by accident, so the server refuses
 to start without one.
+
+Decision assertions must come from an allowed browser origin. By default this
+is `https://<VALENCE_RP_ID>`. Set `VALENCE_WEBAUTHN_ORIGINS` to a comma-separated
+list of exact origins when the hub runs elsewhere, for example
+`https://hub.example.com` or `http://localhost:8790` for the local Atarasy hub.
+Only HTTPS origins and HTTP loopback origins are accepted in this setting.
 
 ## Running the unit tests
 

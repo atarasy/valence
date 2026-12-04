@@ -96,6 +96,7 @@ const engine = new ValenceEngine(ledger, {
   reminderLimit: 1,
   recoveryGraceDays: grace,
   relyingPartyId,
+  decisionOrigins: process.env.VALENCE_WEBAUTHN_ORIGINS?.split(",").map(value => value.trim()),
   isInNetwork: (merchant) => {
     try {
       registry.resolve(merchant);
