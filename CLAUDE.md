@@ -63,15 +63,15 @@ An earlier version of this file said the requirement mirrors Meter, "where an es
 **Believing `experiments/` will follow a change to `engine/src`.** They import it by relative path, so they compile against whatever is there, and **a change to the engine can break the deployed development API while its Vercel bundle goes on building**. Measured on 2026-09-16, when question 55 merged: the bundle built and **12 of `member-postgres`'s 20 tests failed**, because its fixtures named a household `house` and its acceptance flow registered a device's passkey under a mandate's own name. **A build is not evidence there.** Run the experiments after any change to `engine/src`:
 
 ```bash
-cd experiments/member-login   && bun test      # 24
-cd experiments/member-read    && bun test      # 36
-cd experiments/member-transactions && bun test # 114
+cd experiments/member-login   && bun test      # 26
+cd experiments/member-read    && bun test      # 39
+cd experiments/member-transactions && bun test # 120
 # member-postgres needs a real database and reads no other variable:
 export ATARASY_TEST_POSTGRES_URL="postgres://user@host:port/an_isolated_database"
-cd experiments/member-postgres && bun test --timeout 60000   # 20
+cd experiments/member-postgres && bun test --timeout 60000   # 146, 1 skipped
 ```
 
-A throwaway instance is enough (`initdb` into a temporary directory, `pg_ctl start -o "-p <port>"`, `createdb`); the tests apply their own migrations and remove their own rows. **No conformance probe covers this package**, so its rules are proven in its own tests or nowhere, which is how seven refutation rounds each found a defect under the previous round's fix.
+The counts are as of 2026-12-05 (`c0c1d0d`). A throwaway instance is enough (`initdb` into a temporary directory, `pg_ctl start -o "-p <port>"`, `createdb`); the tests apply their own migrations and remove their own rows. **The first `member-postgres` run against an empty database fails 2 tests in `device-acceptance.test.ts`** with `relation "atarasy_member.engine_rows" does not exist`; the file passes alone and the whole suite passes on a second run, on `main` as well. Run it twice before reading a failure there as yours, and compare against `origin/main` on the same database before blaming a change. **No conformance probe covers this package**, so its rules are proven in its own tests or nowhere, which is how seven refutation rounds each found a defect under the previous round's fix.
 
 **Building a deployable `member-postgres` bundle needs every sibling package installed too, not only its own**: `bun install --frozen-lockfile` in `engine/` and each `experiments/*/`, or the bundle fails on `@simplewebauthn/server/helpers`.
 
