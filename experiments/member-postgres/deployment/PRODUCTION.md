@@ -147,3 +147,7 @@ The production entry serves `GET /privacy` and `GET /support` as `text/html` wit
 ## 2026-09-23 evening: redeployed for catalogue revision 3
 
 Redeployed from `9406aae` (catalogue publication signature revision 3, D-1 through D-4), then from `57171db` (the support page now says to use one device for the pilot). Neither commit changed the runtime configuration or the migrations, so no rebind was needed and the deployment stayed bound to `.3`. Checked: `/presenter/self` 401, `/auth/session` 401, AASA 200 with `83W4J65UE6.com.vox.atarasy`.
+
+## 2026-12-05: redeployed for decision origins and product disclosure keys
+
+Both targets redeployed from `c0c1d0d`: #71 (the engine accepts a decision assertion only from an allowed origin, `https://<rp id>` by default) and #72 (product disclosure keys, which contain NUL, are stored under an encoded key). Neither changed the runtime configuration or the migrations, so the configuration fingerprints stayed as bound and no rebind was needed. Each build was staged with `--skip-domain`, its six uploaded files were compared with the local artefact by SHA-1, and it was then promoted: development `dpl_7AJNnJiXFVjFksKDTLeeAeRrww3R`, production `dpl_C6bsyoukCi8khfGK4CwQRpnLNYib`. Checked on both: AASA 200 with the target's app id, `/auth/session` 401, `/presenter/self` 401, and on production `/privacy` and `/support` 200 `text/html`, with no redirects.
