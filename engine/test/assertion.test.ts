@@ -37,12 +37,13 @@ const digestFor = (key: KeyObject) => (key.asymmetricKeyType === "ed25519" ? nul
 /** What an authenticator does: sign its own data and the hash of the client's. */
 function assertFor(
   challenge: string,
-  options: { type?: string; flags?: number; key?: KeyObject; data?: Buffer; relyingParty?: string } = {}
+  options: { type?: string; flags?: number; key?: KeyObject; data?: Buffer; relyingParty?: string; origin?: string; crossOrigin?: boolean } = {}
 ) {
-  const { type = "webauthn.get", flags = 0x05, key = pair.privateKey, relyingParty = RP } = options;
+  const { type = "webauthn.get", flags = 0x05, key = pair.privateKey, relyingParty = RP,
+    origin = `https://${RP}`, crossOrigin } = options;
   const data = options.data ?? authenticatorData(flags, relyingParty);
   const clientDataJson = Buffer.from(
-    JSON.stringify({ type, challenge, origin: "https://atarasy.example" }),
+    JSON.stringify({ type, challenge, origin, crossOrigin }),
     "utf8"
   );
   const signed = Buffer.concat([data, createHash("sha256").update(clientDataJson).digest()]);
@@ -165,6 +166,18 @@ describe("§10.5: the registered key says how its signature is checked", () => {
 });
 
 describe("§10.5, §14b: an assertion is made for one site", () => {
+  test("an explicitly configured decision origin can differ from the relying party host", () => {
+    const origin = "https://hub.atarasy.example";
+    const a = assertFor(challengeFor("o-1", decisions), { origin });
+    expect(verifyDecisionAssertion("o-1", decisions, a, pem, RP, [origin])).toBe(true);
+    expect(verifyDecisionAssertion("o-1", decisions, a, pem, RP)).toBe(false);
+  });
+
+  test("a cross-origin assertion is refused even at an allowlisted origin", () => {
+    const a = assertFor(challengeFor("o-1", decisions), { crossOrigin: true });
+    expect(verifyDecisionAssertion("o-1", decisions, a, pem, RP)).toBe(false);
+  });
+
   test("an assertion made for another relying party is refused", () => {
     // A member's device signed for some other hub's name. The challenge and
     // the signature are both good, and the set was still not confirmed here.

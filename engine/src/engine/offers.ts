@@ -89,6 +89,8 @@ export type EngineConfig = {
    * deployment the name is the hub's and the engine is told it.
    */
   relyingPartyId: string;
+  /** Exact browser origins allowed to submit a protocol decision assertion. */
+  decisionOrigins?: readonly string[];
   /** Appendix A: internal contextual statement opt-in; no HTTP route. */
   memberStatementScope?: MemberStatementScope;
   /** Deployment-bound authenticated digital decisions; absent means disabled. */
@@ -541,6 +543,14 @@ export class ValenceEngine {
           "There is no default: an engine that cannot place an assertion cannot check one."
       );
     }
+    const decisionOrigins = config.decisionOrigins ?? [`https://${config.relyingPartyId}`];
+    if (!Array.isArray(decisionOrigins) || decisionOrigins.length === 0 || !decisionOrigins.every(value => {
+      const origin = typeof value === "string" ? URL.parse(value) : null;
+      return origin !== null && origin.origin === value && (origin.protocol === "https:" ||
+        (origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)));
+    })) {
+      throw new Error("Decision origins must be exact HTTPS or HTTP loopback origins.");
+    }
     if (!Number.isInteger(config.recoveryGraceDays) || config.recoveryGraceDays < 0) {
       throw new Error("recoveryGraceDays must be an integer of at least zero");
     }
@@ -575,7 +585,7 @@ export class ValenceEngine {
       try { validateAndroidAppOrigins(withdrawalScope.androidAppOrigins); } catch { throw new Error('Invalid member withdrawal deployment scope'); }
     }
     const freezeScope = <T extends { androidAppOrigins: readonly string[] }>(scope: T): T => Object.freeze({ ...scope, androidAppOrigins: Object.freeze([...scope.androidAppOrigins]) });
-    this.config = { ...config, ...(withdrawalScope === undefined ? {} : { memberWithdrawalScope: freezeScope(withdrawalScope) }), ...(memberScope === undefined ? {} : { memberStatementScope: freezeScope(memberScope) }),
+    this.config = { ...config, decisionOrigins: Object.freeze([...decisionOrigins]), ...(withdrawalScope === undefined ? {} : { memberWithdrawalScope: freezeScope(withdrawalScope) }), ...(memberScope === undefined ? {} : { memberStatementScope: freezeScope(memberScope) }),
       ...(decisionScope === undefined ? {} : { memberDecisionScope: freezeScope(decisionScope) }) };
     Object.freeze(this.config);
   }
@@ -1198,7 +1208,7 @@ export class ValenceEngine {
           this.config.memberDecisionScope, this.config.relyingPartyId, canonicalDecisions(offerId, decisions).toString(), offer, now)
       : typeof signature === "string"
         ? verifyDecisions(offerId, decisions, signature, mandateKey)
-        : verifyDecisionAssertion(offerId, decisions, signature, mandateKey, this.config.relyingPartyId);
+        : verifyDecisionAssertion(offerId, decisions, signature, mandateKey, this.config.relyingPartyId, this.config.decisionOrigins);
     if (!covered) {
       throw unprocessable("bad_signature", "the signature does not cover this decided set");
     }
