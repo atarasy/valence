@@ -118,7 +118,7 @@ Six real local PostgreSQL integration tests pass: actual engine settlement survi
 
 Use Vercel project `voxtech/atarasy-api-dev`, created for this development service, then add Neon through that project's Storage/Marketplace connection. Do not attach one of the five unrelated databases in Vercel: Vox. The API origin remains https://api-dev.vox.delivery. No public API has been deployed yet.
 
-The same six tests subsequently passed on the dedicated Neon branch dev-postgres-foundation-20260913 (br-soft-sound-b3i9xnjm) in project young-pond-73223516, with 20 assertions. The first remote run exceeded Bun's default five-second test timeout in three multi-step fixtures; the rerun used a 30-second test timeout without changing database lock or statement deadlines. Neon connections explicitly use sslmode=verify-full. The default branch was not migrated. This extends database evidence to Neon, not to the unimplemented member API or Vercel runtime.
+The same six tests subsequently passed on the dedicated Neon branch dev-postgres-foundation-20260913 (br-soft-sound-b3i9xnjm) in project young-pond-73223516, with 20 assertions. The first remote run exceeded Bun's default five-second test timeout in three multi-step fixtures; the rerun used a 30-second test timeout without changing database lock or statement deadlines. Neon connections explicitly use sslmode=verify-full. The default branch was not migrated. This extends database evidence to Neon, not to the unimplemented member API or Vercel runtime. That branch was archived and then deleted on 2026-12-05; the record above is all that remains of it, so a rerun needs a new branch.
 
 ## Development HTTP deployment
 
