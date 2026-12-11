@@ -15,7 +15,7 @@ import { adoptOnSignIn } from './member-adoption.ts';
 export function memberRuntime(store:Store,c:MemberRuntimeConfig,now=Date.now) {
  const path=memberRecords(store,{environment:c.environment,audience:c.origin});
  const memberScope={environment:c.environment,origin:c.origin,androidAppOrigins:c.androidAppOrigins};
- const engine=new ValenceEngine(new InMemoryLedger(store),{explorationRate:c.explorationRate,reminderLimit:c.reminderLimit,recoveryGraceDays:c.recoveryGraceDays,relyingPartyId:c.rpID,memberStatementScope:memberScope,memberDecisionScope:memberScope,memberWithdrawalScope:memberScope},store);
+ const engine=new ValenceEngine(new InMemoryLedger(store),{explorationRate:c.explorationRate,reminderLimit:c.reminderLimit,recoveryGraceDays:c.recoveryGraceDays,relyingPartyId:c.rpID,decisionOrigins:[c.origin],memberStatementScope:memberScope,memberDecisionScope:memberScope,memberWithdrawalScope:memberScope},store);
  const deliveries=new DeliveryRegister(store);engine.readDeliveriesFrom(new LocalDeliveries(deliveries));
  const quotes=new CarriageQuotes(store);
  const approvalCarriage=(id:string)=>engine.mustGet(id,now()).binding==='digital'?quotes.find(id):deliveries.find(id);

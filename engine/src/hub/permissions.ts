@@ -145,6 +145,13 @@ export class PermissionLedger {
     return action;
   }
 
+  discardUnclaimedAction(household: string, id: string): void {
+    const action = this.actions.get(id);
+    if (action?.household === household && !this.forHousehold(household).some(row => row.asked_from === id)) {
+      this.actions.delete(id);
+    }
+  }
+
   grant(input: {
     household: string;
     grantee: string;

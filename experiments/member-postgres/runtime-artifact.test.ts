@@ -10,7 +10,7 @@ const dirs:string[]=[];afterEach(()=>{for(const d of dirs.splice(0))rmSync(d,{re
 test('real isolated bundle manifest verifies and changes to code, deployment files or inventory refuse',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'runtime-artifact-test-'));dirs.push(dir);const output=join(dir,'bundle');
  const child=Bun.spawn([process.execPath,new URL('./deployment/build.ts',import.meta.url).pathname,output],{stdout:'pipe',stderr:'pipe'});
- const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);expect(code).toBe(0);expect(stderr).toBe('');expect(stdout).toContain('Built isolated Vercel artifact:');
+ const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);expect(code).toBe(0);expect(stderr).toBe('');expect(stdout).toContain('Built isolated Vercel artifact:');expect(stdout).toContain(`Build Bun runtime: ${Bun.version}`);
  const manifest=await Bun.file(join(output,'runtime-manifest.json')).json();const identity={id:DEPLOYMENT_ID,environment:config.environment,origin:config.origin,epoch:1};
  expect(verifyRuntimeArtifact(output,identity,config as MemberRuntimeConfig,manifest.fingerprint).fingerprint).toBe(manifest.fingerprint);
  expect(()=>verifyRuntimeArtifact(output,{...identity,epoch:2},config as MemberRuntimeConfig,manifest.fingerprint)).toThrow();

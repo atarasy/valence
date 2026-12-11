@@ -82,3 +82,26 @@ test("clause 43: the node is handed over through a carried route only on the hou
   expect((await ok.json() as { household: string }).household).toBe(HOUSEHOLD);
 });
 
+test("a returning household signs leave and export within its current enrolment", async () => {
+  const h = host(), rpID = h.engine.relyingPartyId;
+  const pem = MANDATE_PAIR.publicKey.export({ type: "spki", format: "pem" }).toString();
+  expect((await post(h, HOUSEHOLD, signedLeave(HOUSEHOLD, rpID))).status).toBe(200);
+  h.engine.registerIdentity(HOUSEHOLD, pem);
+  const { generation } = await (await h.app(new Request(path(HOUSEHOLD)))).json();
+  expect(typeof generation).toBe("string");
+  const signed = (canonical: typeof canonicalLeave, selected?: string) => {
+    const at = Date.now();
+    return { at, signature: sign(null, canonical(HOUSEHOLD, rpID, at, selected), MANDATE_PAIR.privateKey).toString("base64") };
+  };
+  const exportNode = (selected?: string) => h.app(new Request(path(HOUSEHOLD).replace(/leave$/, "export"), {
+    method: "POST", body: JSON.stringify(signed(canonicalExport, selected)),
+  }));
+  expect((await exportNode()).status).toBe(422);
+  expect((await exportNode(generation)).status).toBe(200);
+  expect((await post(h, HOUSEHOLD, signed(canonicalLeave, generation))).status).toBe(200);
+  h.engine.registerIdentity(HOUSEHOLD, pem);
+  const returned = await (await h.app(new Request(path(HOUSEHOLD)))).json();
+  expect(returned.generation).not.toBe(generation);
+  expect((await exportNode(returned.generation)).status).toBe(200);
+});
+

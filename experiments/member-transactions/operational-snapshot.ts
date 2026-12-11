@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import schema from './operational-schema-v1.json';
 import enrollmentSchema from './operational-schema-v2.json';
-export const operationalNamespaces = 'offers bare_receipts notes settlements settled_here decided_protections mandate_reads provenance carried_payments mandate_claims member_statement_confirmations configs edges identities disclosures confirmations root_endorsed reservations mandates recoveries household_settled household_offers delivery permissions permission_actions permission_queries recoverers recovery_channels recovery_log deliberations registry_entries registry_keys writer_activation member_runtime'.split(' ');
+export const operationalNamespaces = 'offers bare_receipts notes settlements settled_here decided_protections mandate_reads provenance carried_payments mandate_claims member_statement_confirmations configs presenter_configs edges identities disclosures confirmations root_endorsed departed_households reservations mandates recoveries household_settled household_pending_settlements household_offers delivery permissions permission_actions permission_queries recoverers recovery_channels recovery_log deliberations registry_entries registry_keys writer_activation member_runtime'.split(' ');
 const baseTables = 'atomic_meta atomic_rows authority_meta principals credentials sessions ownership login_meta passkeys challenges binding_meta bindings operation_meta operations statement_review_meta statement_reviews'.split(' ');
 type Scope = { environment: string; origin: string; rpID: string };
 type Snapshot = Record<string, Record<string, any>[]>;
@@ -21,7 +21,9 @@ function validate(rows: Snapshot, p: Scope) {
   const maps = new Map<string, Map<string, any>>();
   for (const row of rows.atomic_rows!) {
     if (!operationalNamespaces.includes(row.namespace) || typeof row.k !== 'string' || typeof row.v !== 'string') refuse();
-    const map = maps.get(row.namespace) ?? new Map(); map.set(row.k, JSON.parse(row.v)); maps.set(row.namespace, map);
+    const value=JSON.parse(row.v);
+    if(row.namespace==='presenter_configs'&&(!value||typeof value.presenter!=='string'||typeof value.version!=='string'||row.k!==JSON.stringify([value.presenter,value.version])))refuse();
+    const map = maps.get(row.namespace) ?? new Map(); map.set(row.k, value); maps.set(row.namespace, map);
   }
   const get = (name: string, key: string) => maps.get(name)?.get(key);
   const principals = new Map(rows.principals!.map(r => [r.id,r])), credentials = new Map(rows.credentials!.map(r => [r.id,r])), passkeys = new Map(rows.passkeys!.map(r => [r.id,r]));

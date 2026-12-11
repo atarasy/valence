@@ -11,8 +11,10 @@ const savepoints=new WeakMap<Store,<T>(fn:()=>T)=>T>();
 export class StoreError extends Error {}
 export function storeSavepoint<T>(store:Store,fn:()=>T):T {const save=savepoints.get(store);if(!save)throw new StoreError('Unknown PostgreSQL capability');return save(fn);}
 type Row = {namespace:string; key:string; value:string};
-type Workload = 'default' | 'admission' | 'member' | 'essential';
+type Workload = 'default' | 'admission' | 'login-admission' | 'member' | 'essential';
 const admissionNamespace='member_admission';
+export const loginChallengeNamespace='member_login_challenges';
+const admissionNamespaces=[admissionNamespace,loginChallengeNamespace];
 // PostgreSQL text cannot hold the separator used by product disclosure keys.
 const disclosuresNamespace='disclosures', productDisclosureRows='postgres_product_disclosures';
 function storageKey(namespace:string,key:string):[string,string] {
@@ -61,10 +63,11 @@ export function postgresStore(pool:Pool,input:Identity) {
   async run<T>(work:(store:Store)=>Promise<T>|T,workload:Workload='default'):Promise<T> {
    const c=await pool.connect();let active=false,broken=false;
    const check=()=>{if(!active)throw new StoreError('PostgreSQL scope ended');};
-   const admission=workload==='admission';
-   const selected=admission?'namespace IN (\'member_config\',\'member_admission\')':'namespace <> \'member_admission\'';
+   const restricted=workload==='admission'||workload==='login-admission';
+   const namespaces=restricted?['member_config',workload==='admission'?admissionNamespace:loginChallengeNamespace]:admissionNamespaces;
+   const selected=restricted?'namespace=ANY($2::text[])':'NOT (namespace=ANY($2::text[]))';
    const capacity=async()=>{
-    const {rows:[s]}=await c.query<{n:number;bytes:string}>(`SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected}`,[p.id]);
+    const {rows:[s]}=await c.query<{n:number;bytes:string}>(`SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected}`,[p.id,namespaces]);
     return {n:s!.n,bytes:Number(s!.bytes)};
    };
    try {
@@ -77,7 +80,7 @@ export function postgresStore(pool:Pool,input:Identity) {
     if(!control||control.environment!==p.environment||control.origin!==p.origin||control.epoch!==p.epoch||!control.enabled)throw new StoreError('PostgreSQL writer fenced');
     const before=await capacity();
     if(before.n>10000||before.bytes>16_777_216)throw new StoreError('PostgreSQL snapshot limit');
-    const {rows}=await c.query<Row>(`SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected} ORDER BY ordinal`,[p.id]);
+    const {rows}=await c.query<Row>(`SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 AND ${selected} ORDER BY ordinal`,[p.id,namespaces]);
     const snapshots=new Map<string,Map<string,string>>();
     for(const r of rows){
      const [namespace,key]=logicalKey(r.namespace,r.key);
@@ -91,7 +94,7 @@ export function postgresStore(pool:Pool,input:Identity) {
     const store:Store={
      map<V>(namespace:string):Map<string,V> {
       check();if(!validName(namespace)||namespace===productDisclosureRows||used.has(namespace))throw new StoreError('Invalid or duplicate PostgreSQL map');used.add(namespace);
-      if(admission?namespace!=='member_config'&&namespace!==admissionNamespace:namespace===admissionNamespace)throw new StoreError('PostgreSQL map outside workload');
+      if(restricted?!namespaces.includes(namespace):namespaces.includes(namespace))throw new StoreError('PostgreSQL map outside workload');
       const map=new Map<string,V>();for(const [key,value]of snapshots.get(namespace)??[])map.set(key,JSON.parse(value));
       liveMaps.push(map);
       let proxy:Map<string,V>;

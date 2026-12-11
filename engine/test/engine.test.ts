@@ -29,6 +29,23 @@ const baseOffer = (candidates: {
   ...overrides,
 });
 
+test("withdrawal preserves a presented offer until its reservation is released", async () => {
+  const { engine, ledger } = makeEngine();
+  const draft = engine.createOffer(baseOffer([
+    { product: "tea-a" },
+    { product: "tea-b", is_exploration: true, predicted_conversion: 0.05 },
+  ]));
+  await engine.present(draft.id);
+  const release = ledger.release.bind(ledger);
+  ledger.release = async () => { throw new Error("Ledger unavailable"); };
+  await expect(engine.withdraw(draft.id)).rejects.toThrow("Ledger unavailable");
+  expect(engine.mustGet(draft.id).state).toBe("presented");
+  expect(ledger.get(draft.id)?.status).toBe("held");
+  ledger.release = release;
+  expect((await engine.withdraw(draft.id)).state).toBe("withdrawn");
+  expect(ledger.get(draft.id)?.status).toBe("released");
+});
+
 describe("construction", () => {
   test("refuses an exploration rate of zero", () => {
     expect(

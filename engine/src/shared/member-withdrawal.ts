@@ -1,6 +1,5 @@
 import { createHash, createPublicKey } from 'node:crypto';
 import { verifyAssertion, type Assertion } from './decisions.js';
-import { acceptsAssertionOrigin } from './assertion-origins.js';
 
 export const MEMBER_WITHDRAWAL_PROFILE = 'atarasy.member-withdrawal-authorisation.1';
 export type MemberWithdrawalEnvelope = {
@@ -40,9 +39,7 @@ export function verifyMemberWithdrawal(e: MemberWithdrawalEnvelope, assertion: A
     for (const value of Object.values(assertion)) {
       if (typeof value !== 'string' || !value || value.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(value) || Buffer.from(value, 'base64url').toString('base64url') !== value) return false;
     }
-    const client = JSON.parse(Buffer.from(assertion.client_data_json, 'base64url').toString());
-    if (!acceptsAssertionOrigin(scope.origin, scope.androidAppOrigins, client.origin) || (client.crossOrigin !== undefined && client.crossOrigin !== false) || client.topOrigin !== undefined) return false;
-    return verifyAssertion(memberWithdrawalBytes(e), assertion, key, rpID);
+    return verifyAssertion(memberWithdrawalBytes(e), assertion, key, rpID, [scope.origin, ...scope.androidAppOrigins]);
   } catch { return false; }
 }
 /** Fixed field ordering preserves exact replay identity across JSON object order. */

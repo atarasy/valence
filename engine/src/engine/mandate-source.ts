@@ -1,4 +1,5 @@
 import { unprocessable } from "../common/errors.js";
+import { remoteBase, remoteFetch, remoteText } from "./remote-http.js";
 import { MAX_COOLING_SECONDS, type Mandate } from "../hub/mandates.js";
 
 /**
@@ -208,16 +209,20 @@ export class LocalMandates implements MandateSource {
  * transport failure refuses the request instead.
  */
 export class RemoteMandates implements MandateSource {
+  private readonly base: string;
   constructor(
-    private readonly base: string,
+    base: string,
     private readonly fetchImpl: typeof fetch = fetch
-  ) {}
+  ) {
+    this.base = remoteBase(base);
+  }
 
   async get(id: string): Promise<Mandate | undefined> {
     let response: Response;
     try {
-      response = await this.fetchImpl(
-        `${this.base.replace(/\/+$/, "")}/_node/mandates/${encodeURIComponent(id)}`,
+      response = await remoteFetch(
+        this.fetchImpl,
+        `${this.base}/_node/mandates/${encodeURIComponent(id)}`,
         { headers: { accept: "application/json" } }
       );
     } catch (err) {
@@ -227,12 +232,14 @@ export class RemoteMandates implements MandateSource {
       );
     }
     if (response.status === 404) {
+      void response.body?.cancel().catch(() => {});
       // The hub answered and does not hold it. A mandate this deployment does
       // not hold is left alone, which is what the engine does with an unknown
       // mandate anyway: refusing every offer would be a gate, not a protection.
       return undefined;
     }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw unprocessable(
         "hub_refused",
         `the hub answered ${response.status} for mandate ${id}`
@@ -243,7 +250,7 @@ export class RemoteMandates implements MandateSource {
     // is a mandate that refuses nothing.
     let body: unknown;
     try {
-      body = await response.json();
+      body = JSON.parse(await remoteText(response));
     } catch {
       throw unprocessable(
         "hub_refused",
@@ -333,8 +340,9 @@ export class RemoteMandates implements MandateSource {
   }> {
     let response: Response;
     try {
-      response = await this.fetchImpl(
-        `${this.base.replace(/\/+$/, "")}/_node/mandates?household=${encodeURIComponent(household)}`,
+      response = await remoteFetch(
+        this.fetchImpl,
+        `${this.base}/_node/mandates?household=${encodeURIComponent(household)}`,
         { headers: { accept: "application/json" } }
       );
     } catch (err) {
@@ -344,6 +352,7 @@ export class RemoteMandates implements MandateSource {
       );
     }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw unprocessable(
         "hub_refused",
         `the hub answered ${response.status} for the mandates of ${household}`
@@ -356,7 +365,7 @@ export class RemoteMandates implements MandateSource {
     // pass on 2026-09-16, which measured `200 {}` reading as none.
     let body: unknown;
     try {
-      body = await response.json();
+      body = JSON.parse(await remoteText(response));
     } catch {
       throw unprocessable(
         "hub_refused",

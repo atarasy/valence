@@ -40,6 +40,8 @@ LOCAL_DATABASE_URL=postgres://127.0.0.1/atarasy_local \
 
 The written file is `{"presenter":"...","displayName":"...","token":"apr1_..."}`; the field Vox's `VOX_PRESENTER_TOKEN` reads is `token`.
 
+Presenter credentials expire 90 days after issue, including existing credentials. Issuing a replacement invalidates all earlier credentials for that presenter. Run `bun local-presenter-credential.ts revoke <presenter>` with the same local configuration to invalidate them without issuing a replacement.
+
 ```
 curl -i http://127.0.0.1:8788/presenter/self
 # 401 {"error":"unauthorised", ...}
@@ -97,7 +99,9 @@ Every unit checks out one pg connection, begins a transaction and locks the depl
 
 Results must be structured-cloneable. Captured map methods and iterators cannot operate after the callback ends. Exceptions, invalid output, database errors and payload-limit failures roll back. No callback or uncertain commit is retried automatically. The pool retains TLS verification defaults. Production integration must install an idle-pool error handler and Vercel pool lifecycle integration before serving requests.
 
-The snapshot hard limits are 10,000 business rows, 16 MiB encoded business state, 1 MiB per value and 10,000 staged writes per transaction. Public business writes stop growing the snapshot above 9,000 rows or 15,000,000 bytes. Login, logout, recovery and leave have reserved headroom. Outstanding login challenges are capped at 256 per deployment. Admission counters use a separate bounded namespace and do not load the business snapshot. Private-node limits are documented in [PRIVATE_NODE.md](PRIVATE_NODE.md). The business snapshot is loaded in full and all work for one deployment is serialised. This is a development baseline, not an established capacity claim. Lock/statement limits are 5 seconds and idle-transaction timeout is 10 seconds; callbacks must only perform bounded local work and must not dispatch external effects. Administrative direct SQL is outside the writer fencing guarantee.
+The snapshot hard limits are 10,000 business rows, 16 MiB encoded business state, 1 MiB per value and 10,000 staged writes per transaction. Public business writes stop growing the snapshot above 9,000 rows or 15,000,000 bytes. Login verification, logout, recovery and leave have reserved headroom. Each trusted transport peer may hold up to four outstanding login challenges. Issuance and one-time consumption use a bounded admission namespace outside business capacity and operational snapshots. A verification consumes the challenge before checking its assertion, even when completion arrives over a different peer. Admission counters also have their own bounded workload. Private-node limits are documented in [PRIVATE_NODE.md](PRIVATE_NODE.md). The business snapshot is loaded in full and all work for one deployment is serialised. This is a development baseline, not an established capacity claim. Lock/statement limits are 5 seconds and idle-transaction timeout is 10 seconds; callbacks must only perform bounded local work and must not dispatch external effects. Administrative direct SQL is outside the writer fencing guarantee.
+
+The authenticated `GET /member/account/export` and `GET /presenter/export` routes stream larger archives as the same JSON response once the scoped snapshot has committed. A disconnected client can retry the export. Other response limits are independent.
 
 ## Member persistence composition
 

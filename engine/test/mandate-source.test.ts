@@ -35,12 +35,12 @@ describe("§13.1: where the engine reads a protection from", () => {
 
   test("the remote source asks the hub over the endpoint the specification defines", async () => {
     let asked = "";
-    const source = new RemoteMandates("http://hub.example/", (async (url: string) => {
+    const source = new RemoteMandates("https://hub.example/", (async (url: string) => {
       asked = url;
       return new Response(JSON.stringify(mandate), { status: 200 });
     }) as never);
     expect(await source.get("m-1")).toEqual(mandate);
-    expect(asked).toBe("http://hub.example/_node/mandates/m-1");
+    expect(asked).toBe("https://hub.example/_node/mandates/m-1");
   });
 
   test("the remote source asks the hub whether a household has any mandate (§16.2)", async () => {
@@ -54,12 +54,12 @@ describe("§13.1: where the engine reads a protection from", () => {
     // the transport.
     let asked = "";
     const answering = (body: string, status = 200) =>
-      new RemoteMandates("http://hub.example/", (async (url: string) => {
+      new RemoteMandates("https://hub.example/", (async (url: string) => {
         asked = url;
         return new Response(body, { status });
       }) as never);
     expect(await answering(JSON.stringify({ has: true })).holdsAny("key:h")).toBe(true);
-    expect(asked).toBe("http://hub.example/_node/mandates?household=key%3Ah");
+    expect(asked).toBe("https://hub.example/_node/mandates?household=key%3Ah");
     expect(await answering(JSON.stringify({ has: false })).holdsAny("key:h")).toBe(false);
     for (const [what, body, status] of [
       ["an empty object", "{}", 200],
@@ -79,7 +79,7 @@ describe("§13.1: where the engine reads a protection from", () => {
     // Reading that as "no ceiling" would charge a giver past the ceiling it
     // set, so it refuses instead, as `holdsAny` does for a missing `has`.
     const answering = (body: string, status = 200) =>
-      new RemoteMandates("http://hub.example/", (async () => new Response(body, { status })) as never);
+      new RemoteMandates("https://hub.example/", (async () => new Response(body, { status })) as never);
     expect(await answering(JSON.stringify({ has: true, ceiling_daily: 500 })).dailyCeilingOf("key:g")).toBe(500);
     expect(await answering(JSON.stringify({ has: false, ceiling_daily: null })).dailyCeilingOf("key:g")).toBeNull();
     for (const [what, body] of [
@@ -95,7 +95,7 @@ describe("§13.1: where the engine reads a protection from", () => {
 
   test("the remote source reads a giver's tightest out-of-network ceiling, and silence is not none (clause 46, question 65)", async () => {
     const answering = (body: string, status = 200) =>
-      new RemoteMandates("http://hub.example/", (async () => new Response(body, { status })) as never);
+      new RemoteMandates("https://hub.example/", (async () => new Response(body, { status })) as never);
     expect(await answering(JSON.stringify({ has: true, ceiling_daily: null, ceiling_out_of_network: 0 })).outOfNetworkCeilingOf("key:g")).toBe(0);
     expect(await answering(JSON.stringify({ has: false, ceiling_daily: null, ceiling_out_of_network: null })).outOfNetworkCeilingOf("key:g")).toBeNull();
     for (const [what, body] of [
@@ -178,7 +178,7 @@ describe("§13.1: where the engine reads a protection from", () => {
     // is the escape the question closes. So it refuses, as `dailyCeilingOf`
     // does for its own field.
     const answering = (body: string, status = 200) =>
-      new RemoteMandates("http://hub.example/", (async () => new Response(body, { status })) as never);
+      new RemoteMandates("https://hub.example/", (async () => new Response(body, { status })) as never);
     const full = JSON.stringify({ has: true, ceiling_daily: 500, ceiling_out_of_network: 1200, cooling_seconds: 60 });
     expect(await answering(full).outOfNetworkCeilingOf("key:h")).toBe(1200);
     expect(await answering(full).coolingSecondsOf("key:h")).toBe(60);
@@ -204,7 +204,7 @@ describe("§13.1: where the engine reads a protection from", () => {
     // `{}` read as a mandate leaves every field undefined, which is a mandate
     // that refuses nothing: the lapse comparison and both ceilings are false.
     const answering = (body: string) =>
-      new RemoteMandates("http://hub.example", (async () => new Response(body, { status: 200 })) as never);
+      new RemoteMandates("https://hub.example", (async () => new Response(body, { status: 200 })) as never);
     for (const body of ["{}", "<!doctype html>", "null", JSON.stringify({ household: 1 })]) {
       expect([body, await answering(body).get("m-1").then(() => "answered", (e) => (e as { code: string }).code)])
         .toEqual([body, "hub_refused"]);
@@ -215,7 +215,7 @@ describe("§13.1: where the engine reads a protection from", () => {
     // The engine leaves an unknown mandate alone rather than refusing every
     // offer under it: a deployment may carry mandates elsewhere, and refusing
     // would be a gate rather than a protection.
-    const source = new RemoteMandates("http://hub.example", (async () =>
+    const source = new RemoteMandates("https://hub.example", (async () =>
       new Response("", { status: 404 })) as never);
     expect(await source.get("m-1")).toBeUndefined();
   });
@@ -223,14 +223,14 @@ describe("§13.1: where the engine reads a protection from", () => {
   test("a hub that cannot be reached is not a hub that says there is no mandate", async () => {
     // The direction that matters. Reading a timeout as "no mandate" would drop
     // every protection the moment the network did, which fails open.
-    const source = new RemoteMandates("http://hub.example", (async () => {
+    const source = new RemoteMandates("https://hub.example", (async () => {
       throw new Error("connection refused");
     }) as never);
     expect(source.get("m-1")).rejects.toThrow(/could not be reached/);
   });
 
   test("a hub that refuses is not a hub that says there is no mandate either", async () => {
-    const source = new RemoteMandates("http://hub.example", (async () =>
+    const source = new RemoteMandates("https://hub.example", (async () =>
       new Response("", { status: 500 })) as never);
     expect(source.get("m-1")).rejects.toThrow(/answered 500/);
   });

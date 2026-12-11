@@ -3,7 +3,9 @@ import type { openMemberAuthority } from '../member-read/authority.ts';
 import type { openVerifiedLogin } from './login.ts';
 import type { openEnrollment } from './enrollment.ts';
 type Deps = {
-  authority: ReturnType<typeof openMemberAuthority>; login: ReturnType<typeof openVerifiedLogin>; enrollment: ReturnType<typeof openEnrollment>;
+  authority: ReturnType<typeof openMemberAuthority>;
+  login: Pick<ReturnType<typeof openVerifiedLogin>, 'scope'|'finish'> & Partial<Pick<ReturnType<typeof openVerifiedLogin>, 'begin'>>;
+  enrollment: ReturnType<typeof openEnrollment>;
   read: (request: Request) => Promise<Response>;
   admit: (context: { peer: string; operation: string }) => Promise<boolean>;
   maxBodyBytes: number;
@@ -31,6 +33,12 @@ async function body(request: Request, limit: number): Promise<Record<string, unk
 }
 function shape(value: Record<string, unknown>, keys: string[]) {
   if (Object.keys(value).length !== keys.length || keys.some(k => !Object.hasOwn(value, k))) throw new Error('Unexpected fields');
+}
+export function ceremonyReply(value: unknown): value is {id:string;response:Record<string,unknown>} {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const {id,response}=value as Record<string,unknown>;
+  return Object.keys(value).length === 2 && typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id) &&
+    !!response && typeof response === 'object' && !Array.isArray(response);
 }
 export function memberTransport(deps: Deps) {
   if (!Number.isSafeInteger(deps.maxBodyBytes) || deps.maxBodyBytes < 1 || typeof deps.admit !== 'function') throw new Error('Explicit transport bounds required');
@@ -63,11 +71,11 @@ export function memberTransport(deps: Deps) {
     try {
       input = await body(request, deps.maxBodyBytes);
       shape(input, path.endsWith('/verify') ? ['id','response'] : path === '/auth/enrollment/options' ? ['invitation'] : []);
-      if (path.endsWith('/verify') && (typeof input.id !== 'string' || !/^[0-9a-f-]{36}$/.test(input.id) || !input.response || typeof input.response !== 'object' || Array.isArray(input.response))) throw new Error('Invalid ceremony');
+      if (path.endsWith('/verify') && !ceremonyReply(input)) throw new Error('Invalid ceremony');
       if (path === '/auth/enrollment/options' && typeof input.invitation !== 'string') throw new Error('Invalid invitation');
     } catch { return refused(400); }
     try {
-      if (path === '/auth/login/options') return json(200, deps.login.begin());
+      if (path === '/auth/login/options') return deps.login.begin ? json(200, deps.login.begin()) : refused(404);
       if (path === '/auth/login/verify') return json(200, await deps.login.finish(input.id as string, input.response as unknown as AuthenticationResponseJSON));
       if (path === '/auth/enrollment/options') return json(200, await deps.enrollment.begin(input.invitation as string));
       if (path === '/auth/enrollment/verify') return json(201, await deps.enrollment.finish(input.id as string, input.response as unknown as RegistrationResponseJSON));

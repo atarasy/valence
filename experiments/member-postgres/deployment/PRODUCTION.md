@@ -18,9 +18,9 @@ Every other runtime value in `production/config.json` equals the development one
 
 Every command that connects takes its target explicitly and checks it three times before writing anything.
 
-1. **The label.** `NEON_PROJECT_ID` must equal the target's project id, or the command stops before connecting. The development commands that existed before this file (`bootstrap.ts` with no flag, `device-acceptance.ts`, `presenter-credential.ts`) still require `young-pond-73223516`, so none of them runs against production. `NEON_PROJECT_ID` is read from whatever the operator typed or put in `--env-file`, and the command line wins when the two disagree; every command below sets it on the command line, so this check proves what was typed, not what `DATABASE_URL_UNPOOLED` names.
+1. **The label.** `NEON_PROJECT_ID` must equal the target's project id, or the command stops before connecting. `bootstrap.ts` and `presenter-credential.ts` select development by default. `device-acceptance.ts` always requires the development project. `NEON_PROJECT_ID` is read from whatever the operator typed or put in `--env-file`, and the command line wins when the two disagree; every command below sets it on the command line, so this check proves what was typed, not what `DATABASE_URL_UNPOOLED` names.
 2. **The connection.** For production only, `DATABASE_URL_UNPOOLED`'s own host must be the real project's Neon endpoint (`ep-curly-sound-b33yhpem`, or its pooled form `-pooler`), or the command stops before connecting. This is what the label check above cannot see: a correct `NEON_PROJECT_ID` typed alongside a `DATABASE_URL_UNPOOLED` from the wrong file still passes the label, and until this check existed it would have connected. No development endpoint id is recorded in this repository, so development keeps only the label and database checks.
-3. **The database.** `bootstrap.ts`, `review-invite.ts` and `review-proposal.ts` then read `atarasy_member.control` and refuse if it already holds a deployment scoped to the other target's environment. This is what catches an environment file whose label and connection string came from different places. A database with no control table yet passes.
+3. **The database.** `bootstrap.ts`, `review-invite.ts`, `review-proposal.ts` and `presenter-credential.ts` then read `atarasy_member.control` and refuse if it already holds a deployment scoped to the other target's environment. This is what catches an environment file whose label and connection string came from different places. A database with no control table yet passes this check.
 
 `targets.test.ts` and `review-invite.test.ts` prove all three in both directions on disposable local databases, and each was watched failing with its guard removed. A disposable database cannot be given the real endpoint's own hostname, so `review-invite.test.ts` stands one in for production with the test-only `ATARASY_TEST_PRODUCTION_ENDPOINT_LABEL` override (`targets.ts`), which nothing outside a test has reason to set.
 
@@ -40,12 +40,14 @@ This must run before the first deploy: the bundle refuses every request until it
 
 Install from the current `bun.lock` with Bun 1.4.5 or a later compatible security release before building. Run `bun install --frozen-lockfile` from this package. For the hosted move suspension and recovery review before rollout, see [MEMBER_HOST_MOVE.md](../MEMBER_HOST_MOVE.md).
 
+Vercel selects the Bun 1.x patch version. The handler checks the version before serving any route and returns a 503 for an unsupported runtime. Each function instance writes `Hosted Bun runtime: <version>` once after accepting the version. During release verification, use the deployment ID in the Vercel runtime log metadata to match this entry with the deployment serving the target domain. Retain the matching `Build Bun runtime: <version>` line alongside the built artifact fingerprint. [Vercel Bun runtime](https://vercel.com/docs/functions/runtimes/bun), [Vercel runtime logs](https://vercel.com/docs/logs/runtime).
+
 ```sh
 bun deployment/build.ts --target production /tmp/atarasy-api-<yyyymmdd-hhmm>
 test -s /tmp/atarasy-api-<yyyymmdd-hhmm>/api/index.js
 ```
 
-The line printed ends `(production, https://members.vox.delivery)`. A failed build leaves a directory without `api/index.js`, which deploys and answers 404 on every route, so do not skip the `test`.
+The artifact fingerprint line ends `(production, https://members.vox.delivery)`. A failed build can leave an output directory without the function bundle. The `test` checks that the bundle exists and is nonempty.
 
 **3. Stage the deployment** without linking inside the output directory, so the runtime manifest's inventory stays exact. Keep the existing domain on its current deployment while the new build runs.
 
@@ -74,7 +76,7 @@ NEON_PROJECT_ID=weathered-violet-85512339 bun --env-file=/absolute/private/atara
 
 It provisions one new principal, unclaimed and with no presenter grants, records it as a review principal, and issues one single-use invitation through the ordinary enrolment service, valid for fourteen days. The passkey is created on the reviewer's device when the invitation is used; this command makes no credential, household, mandate or offer. It has no `--target` and refuses unless all three checks of the guard say production. The code to give App Review is the `token` in the file.
 
-**There is no shipped command that invites an ordinary member.** `review-invite.ts` issues App Review invitations only; `device-acceptance.ts` and `presenter-credential.ts` refuse the production project outright. An operator who provisions an unclaimed principal by hand and calls `enrollment.issueInvitation` directly can still invite a real member this way, but nothing here does that for them, and doing so gives that principal none of the review shop's grant or proposal.
+**There is no shipped command that invites an ordinary member.** `review-invite.ts` issues App Review invitations only. An operator who provisions an unclaimed principal by hand and calls `enrollment.issueInvitation` directly can still invite a real member this way, and doing so gives that principal none of the review shop's grant or proposal.
 
 **6. Nothing else to run.** Everything after the invitation happens on the reviewer's own steps, at whatever hour they take them (next section). `review-proposal.ts` is the fallback if a proposal is ever missing:
 
@@ -142,7 +144,11 @@ The production entry serves `GET /privacy` and `GET /support` as `text/html` wit
 
 ## What stays development-only
 
-`device-acceptance.ts` and `presenter-credential.ts` refuse production. Device acceptance seeds presenters, catalogues and boxes and writes an unsigned mandate claim for the device to sign, which must never happen to a real member.
+`device-acceptance.ts` refuses production. Device acceptance seeds presenters, catalogues and boxes and writes an unsigned mandate claim for the device to sign, which must never happen to a real member.
+
+## Presenter credential rotation
+
+Presenter credentials expire 90 days after issue, including existing credentials. Use `deployment/presenter-credential.ts --target production revoke <presenter>` to invalidate all credentials for a presenter. With the same target flag, `issue <presenter> <display-name> /abs/presenter.pem <merchant> /abs/merchant.pem /abs/private/new-credential.json` replaces the credential for an existing presenter and merchant. Both public keys must match the registered identities. A successful replacement invalidates the preceding credentials. Use the production connection settings and project guard described above.
 
 ## 2026-09-23 evening: redeployed for catalogue revision 3
 

@@ -4,7 +4,7 @@ import {createPool,initialiseDeployment,postgresStore,type Identity} from './sto
 import {migrateDatabase} from './migrate.ts';
 import {openPostgresMemberHTTP} from './http.ts';
 import {memberRuntime} from './runtime.ts';
-import {registerPresenter} from './presenter-http.ts';
+import {presenterCredentials,registerPresenter} from './presenter-http.ts';
 import {canonicalConfig} from '../../engine/src/engine/offers.ts';
 import {canonicalMandate} from '../../engine/src/hub/mandates.ts';
 import {houseOf,mandateOf} from '../member-transactions/atomic-fixture.ts';
@@ -12,6 +12,7 @@ import {canonicalDisclosure} from '../../engine/src/shared/disclosure.ts';
 import {canonicalDecisions} from '../../engine/src/shared/decisions.ts';
 import {canonicalCorrection} from '../../engine/src/shared/correction.ts';
 import {canonicalCorrectionReturn} from '../../engine/src/shared/correction-return.ts';
+import {canonical as lineageBytes} from '../../engine/src/shared/lineage.ts';
 import {PermissionLedger} from '../../engine/src/hub/permissions.ts';
 import {ApprovalDesk} from '../../engine/src/hub/approval.ts';
 import type {MemberRuntimeConfig} from './config.ts';
@@ -56,6 +57,28 @@ async function setup(){
  const offerBody=(version:string,product:string)=>({binding:'physical',household:HOUSE,purpose:'replenish',config_version:version,expires_at:Date.now()+86_400_000,mandate:MANDATE,price_band:null,giver:null,candidates:[{product,quantity:1,predicted_conversion:0.5,is_exploration:true,given_by:null}]});
  return {unit,a,b,tokenA:tokenA!,tokenB:tokenB!,send,offerBody};
 }
+test('rotation and revocation change only the selected presenter credential',async()=>{
+ const s=await setup();
+ const replacement=await s.unit.run(store=>presenterCredentials(memberRuntime(store,config)).issue(s.a.presenter.id,'Shop A',Date.now()));
+ expect((await s.send(s.tokenA,'/presenter/self')).status).toBe(401);
+ expect((await s.send(replacement.token,'/presenter/self')).status).toBe(200);
+ const future=()=>Date.now()+90*24*60*60*1000;
+ expect(await s.unit.run(store=>presenterCredentials(memberRuntime(store,config,future)).resolve(replacement.token))).toBeUndefined();
+ expect(await s.unit.run(store=>presenterCredentials(memberRuntime(store,config)).revoke(s.a.presenter.id))).toBe(1);
+ expect((await s.send(replacement.token,'/presenter/self')).status).toBe(401);
+ expect((await s.send(s.tokenB,'/presenter/self')).status).toBe(200);
+});
+test('presenters can publish and use the same version label independently',async()=>{
+ const s=await setup(),version='spring-1';
+ for(const [shop,token,product] of [[s.a,s.tokenA,'tea-a'],[s.b,s.tokenB,'tea-b']] as const){
+  expect((await s.send(token,'/presenter/configs',shop.catalogue(version))).status).toBe(201);
+  expect((await s.send(token,'/presenter/disclosures',shop.disclosure())).status).toBe(201);
+  const response=await s.send(token,'/presenter/offers',s.offerBody(version,product));
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({presenter:shop.presenter.id,config_version:version});
+ }
+ expect((await s.send(s.tokenA,'/presenter/offers',{...s.offerBody(version,'tea-b'),presenter:s.b.presenter.id})).status).toBe(400);
+});
 test('a presenter credential publishes, presents, delivers and collects only its own box',async()=>{
  const s=await setup();
  expect(await (await s.send(s.tokenA,'/presenter/self')).json()).toEqual({presenter:s.a.presenter.id,displayName:'Shop A'});
@@ -127,11 +150,20 @@ test('presenter opens a product-bound request and can read one bit only after th
  const input={household:HOUSE,product:'tea-a',product_name:'Tea A',review_expires_at:at+10_000,access_expires_at:at+20_000};
  for(const changed of [{...input,presenter:s.b.presenter.id},{...input,scope:['offers']},{...input,product_name:''},{...input,product_name:'A different item'},{...input,review_expires_at:1}])expect((await s.send(s.tokenA,create,changed)).status).not.toBe(201);
  const opened=await s.send(s.tokenA,create,input);expect(opened.status).toBe(201);const review=await opened.json() as any;
- expect(review).toMatchObject({state:'pending',terms:{household:HOUSE,requester:{id:s.a.presenter.id,name:'Shop A'},action:'Check whether you already have Tea A',purpose:'Avoid proposing a gift you already have',fields:[{id:'duplicate_check'}]}});
+ expect(await (await s.send(s.tokenA,create,input)).json()).toEqual(review);
+ expect(review).toMatchObject({state:'pending',terms:{household:HOUSE,requester:{id:s.a.presenter.id,name:'Shop A'},action:'Check whether you already have Tea A from merchant merchant-a',purpose:'Avoid proposing a gift you already have',fields:[{id:'duplicate_check'}]}});
  expect(JSON.stringify(review)).not.toContain('tea-a');expect(Object.keys(review).sort()).toEqual(['decidedAt','digest','permission','state','terms']);
  const query='/presenter/permission-requests/'+review.terms.requestID+'/duplicate-check';
  expect((await s.send(s.tokenA,query,{})).status).toBe(404);expect((await s.send(s.tokenB,query,{})).status).toBe(404);
+ const recordGift=(merchant:string)=>s.unit.run(store=>{
+  const {engine}=memberRuntime(store,config);
+  engine.registerIdentity(s.b.merchant.id,pem(s.b.merchant.pair),true);
+  const edge={from:s.b.merchant.id,to:HOUSE,product:'tea-a',merchant,maker:'maker-a',kind:'gift' as const,occasion:'test',receipt:randomUUID()};
+  engine.acceptEdge({...edge,signature:sign(null,lineageBytes(edge),s.b.merchant.pair.privateKey).toString('base64')});
+ });
+ await recordGift(s.b.merchant.id);
  const granted=await s.unit.run(store=>{const rows=store.map<any>('member_permission_requests'),row=rows.get(review.terms.requestID),ledger=new PermissionLedger(store),permission=ledger.grant({household:HOUSE,grantee:s.a.presenter.id,scope:['duplicate_check'],purpose:review.terms.purpose,expires_at:review.terms.accessExpiresAt,asked_from:row.actionID,now:at});row.state='granted';row.permissionID=permission.id;row.decidedAt=at;rows.set(review.terms.requestID,row);return permission;});
+ expect(await(await s.send(s.tokenA,query,{})).json()).toEqual({already_received:false});
  expect(await(await s.send(s.tokenA,query,{})).json()).toEqual({already_received:false});
  expect(await s.unit.run(store=>new PermissionLedger(store).queriesFor(HOUSE))).toEqual([expect.objectContaining({asked_by:s.a.presenter.id,product:'tea-a',answered:false})]);
  const otherResponse=await s.send(s.tokenA,create,input);expect(otherResponse.status).toBe(201);
@@ -142,7 +174,8 @@ test('presenter opens a product-bound request and can read one bit only after th
   requests.set(row.terms.requestID,{...row,state:'granted',permissionID:live.id,decidedAt:at});
   ledger.revoke(HOUSE,granted.id,at+1);
  });
- expect((await s.send(s.tokenA,'/presenter/permission-requests/'+other.terms.requestID+'/duplicate-check',{})).status).toBe(200);
+ await recordGift(s.a.merchant.id);
+ expect(await(await s.send(s.tokenA,'/presenter/permission-requests/'+other.terms.requestID+'/duplicate-check',{})).json()).toEqual({already_received:true});
  expect((await s.send(s.tokenA,query,{})).status).toBe(404);
 });
 
@@ -193,8 +226,18 @@ test('a presenter exports only its own records, without a delivery code',async()
  const other=await (await s.send(s.tokenB,'/presenter/offers',{...s.offerBody('export-b','tea-b'),binding:'digital'})).json() as {id:string};
  expect((await s.send(s.tokenB,'/presenter/offers/'+other.id+'/carriage-quote',{carriage:900})).status).toBe(201);
 
+ const noteText='商品🙂'.repeat(60_000);
+ await s.unit.run(store=>{
+  const {engine}=memberRuntime(store,config);
+  for(const id of [box.id,cart.id]){
+   const candidate=engine.mustGet(id).candidates[0]!;
+   engine.addNote({candidate:candidate.id,author:HOUSE,text:noteText,shared_with:['merchant']});
+  }
+ });
  const read=await s.send(s.tokenA,'/presenter/export');expect(read.status).toBe(200);
  const text=await read.text(),body=JSON.parse(text);
+ expect(Buffer.byteLength(text)).toBeGreaterThan(1_048_576);
+ expect(body.protocol.notes.map((note:{text:string})=>note.text)).toEqual([noteText,noteText]);
  expect(Object.keys(body).sort()).toEqual(['carriage_quotes','deliveries','protocol']);
  expect(body.protocol).toMatchObject({format:'valence-merchant/1',presenter:s.a.presenter.id});
  expect(Object.keys(body.protocol).sort()).toEqual(['configs','exported_at','format','notes','offers','presenter','recoveries','settlements']);

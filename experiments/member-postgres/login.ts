@@ -1,9 +1,10 @@
 import { records, type Records } from './records.ts';
-import { createPublicKey, randomBytes, randomUUID } from 'node:crypto';
+import { createPublicKey } from 'node:crypto';
 import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { openMemberAuthority } from './authority.ts';
 import { credentialSPKI } from '../member-login/credential-key.ts';
 import { acceptedAssertionOrigins, androidAssertionOrigins } from '../member-login/assertion-origins.ts';
+import type { LoginChallenge } from './login-challenges.ts';
 
 type Authority = ReturnType<typeof openMemberAuthority>;
 type Policy = { environment: string; origin: string; rpID: string; androidAppOrigins?: string[]; challengeLifetimeMs: number; sessionLifetimeMs: number; now?: () => number; onSignIn?: (credentialID: string) => void };
@@ -112,22 +113,13 @@ export function openVerifiedLogin(path: Records, authority: Authority, policy: P
       if (!result.verified || !result.authenticationInfo.userVerified || result.authenticationInfo.credentialID !== credentialID) throw new Error('Portable assertion unavailable');
       return { counter: result.authenticationInfo.newCounter };
     },
-    begin() {
-      const at = now(), expiresAt = at + challengeLifetimeMs; integer(expiresAt);
-      const id = randomUUID(), challenge = randomBytes(32).toString('base64url');
-      db.transaction(() => {
-        challenges.deleteWhere(v=>v.expires<=at);
-        let outstanding=0;
-        challenges.each(()=>{outstanding++;});
-        if(outstanding>=256)throw new Error('Login unavailable');
-        challenges.insert(id,{id,challenge,expires:expiresAt});
-      }).immediate();
-      return { id, expiresAt, publicKey: { challenge, rpId: rpID, timeout: challengeLifetimeMs, userVerification: 'required' as const, allowCredentials: [] } };
-    },
-    async finish(id: string, response: AuthenticationResponseJSON) {
-      // Consume even a failed verification. A crash or bad assertion requires a new ceremony.
+    async finish(id: string, response: AuthenticationResponseJSON, claimed?: LoginChallenge) {
+      if (claimed && claimed.id !== id) throw new Error('Login unavailable');
+      // During rollout, finish challenges already issued by the previous version.
       const flow = db.transaction(() => {
-        const row = challenges.get(id) as { challenge: string; expires: number } | null;
+        challenges.deleteWhere(v=>v.expires<=now());
+        if (claimed) return claimed;
+        const row = challenges.get(id) as Pick<LoginChallenge,'challenge'|'expires'> | null;
         challenges.delete(id);
         return row;
       }).immediate();

@@ -58,7 +58,7 @@ export async function presentReviewProposal(r:Runtime,principal:string,mandate:M
  if(!held||held.household!==mandate.household)throw new Error('Not a review household');
  if(held.offer)return {household:held.household,mandate:mandate.id,presenter:REVIEW_SHOP.presenter,offer:held.offer,presented:false as const};
  const shop=reviewShop(r,at),household=held.household;
- const offer=r.engine.createOffer({binding:'digital',household,purpose:'replenish',config_version:shop.version,expires_at:at+OFFER_DAYS*DAY_MS,mandate:mandate.id,price_band:null,giver:null,candidates:Object.keys(REVIEW_GOODS).map(product=>({product,quantity:1,predicted_conversion:null,is_exploration:true,given_by:null}))});
+ const offer=r.engine.createOffer({presenter:shop.presenter,binding:'digital',household,purpose:'replenish',config_version:shop.version,expires_at:at+OFFER_DAYS*DAY_MS,mandate:mandate.id,price_band:null,giver:null,candidates:Object.keys(REVIEW_GOODS).map(product=>({product,quantity:1,predicted_conversion:null,is_exploration:true,given_by:null}))});
  await r.engine.present(offer.id,at);
  new ApprovalDesk(r.path.store).record({offer:offer.id,perCandidate:Object.fromEntries(offer.candidates.map(v=>[v.id,{alternatives:['Keep using what you already have'],argument_against:'You may not need this yet.'}])),excluded:[],mandate:{kind:'standing',scope:mandate.id,lapses_at:mandate.lapses_at}});
  r.quotes.record(offer.id,0,at);
