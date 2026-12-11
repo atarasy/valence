@@ -1,5 +1,12 @@
 import { expect, test } from 'bun:test';
 import { failureReason } from './entry.ts';
+import { supportedBunVersion } from '../config.ts';
+
+test('the hosted runtime and artifact build require a stable Bun 1.4.5 or newer 1.x', () => {
+ expect(supportedBunVersion('1.4.5')).toBe(true);
+ expect(supportedBunVersion('1.5.0')).toBe(true);
+ for(const version of ['1.4.4','1.4.5-canary.1','2.0.0',undefined])expect(supportedBunVersion(version)).toBe(false);
+});
 
 test('a known startup message passes through unchanged', () => {
  expect(failureReason(new Error('Bound runtime mismatch'))).toBe('Bound runtime mismatch');

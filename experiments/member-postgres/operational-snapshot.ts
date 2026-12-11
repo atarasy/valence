@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import { StoreError, type Identity } from './store.ts';
+import { loginChallengeNamespace, StoreError, type Identity } from './store.ts';
 
 type Row = { namespace: string; key: string; value: string };
 export type DeploymentSnapshot = { format: 'atarasy.postgres-snapshot.1'; identity: Identity; sourceEnabled: boolean; schema: string; rows: Row[]; digest: string };
@@ -19,7 +19,7 @@ function validate(input: DeploymentSnapshot, expected: Identity): DeploymentSnap
  if (s.identity.id !== expected.id || s.identity.environment !== expected.environment || s.identity.origin !== expected.origin || s.identity.epoch !== expected.epoch || !Array.isArray(s.rows) || s.rows.length > 10000) fail();
  let size = 0; const seen = new Set<string>();
  for (const row of s.rows) {
-  if (!row || Object.keys(row).sort().join(',') !== 'key,namespace,value' || !name(row.namespace) || typeof row.key !== 'string' || typeof row.value !== 'string') fail();
+  if (!row || Object.keys(row).sort().join(',') !== 'key,namespace,value' || !name(row.namespace) || row.namespace===loginChallengeNamespace || typeof row.key !== 'string' || typeof row.value !== 'string') fail();
   const key = JSON.stringify([row.namespace, row.key]); if (seen.has(key)) fail(); seen.add(key);
   const bytes = Buffer.byteLength(row.value); size += bytes; if (bytes > 1048576 || size > 16777216) fail();
   JSON.parse(row.value);
@@ -41,10 +41,10 @@ async function schemaDigest(c: PoolClient): Promise<string> {
 async function captureLocked(c: PoolClient, p: Identity): Promise<DeploymentSnapshot> {
   const { rows } = await c.query('SELECT environment,origin,epoch,enabled FROM atarasy_member.control WHERE id=$1 FOR UPDATE',[p.id]);
   const control = rows[0]; if (!control || control.environment !== p.environment || control.origin !== p.origin || control.epoch !== p.epoch) fail();
-  const bounds = await c.query('SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1',[p.id]);
+  const bounds = await c.query('SELECT count(*)::int AS n,coalesce(sum(octet_length(value)),0)::text AS bytes FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace<>$2',[p.id,loginChallengeNamespace]);
   if (bounds.rows[0].n > 10000 || Number(bounds.rows[0].bytes) > 16777216) fail();
   const schema = await schemaDigest(c);
-  const result = await c.query<Row>('SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 ORDER BY ordinal',[p.id]);
+  const result = await c.query<Row>('SELECT namespace,key,value FROM atarasy_member.engine_rows WHERE deployment=$1 AND namespace<>$2 ORDER BY ordinal',[p.id,loginChallengeNamespace]);
   const content = { format: 'atarasy.postgres-snapshot.1' as const, identity:p, sourceEnabled:control.enabled as boolean, schema, rows:result.rows };
   return validate({...content,digest:sha(content)},p);
 }

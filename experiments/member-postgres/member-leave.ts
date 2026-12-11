@@ -165,7 +165,19 @@ export function openMemberLeave(r: ReturnTypeMemberRuntime, ctx: LeaveContext, p
       bump('ownership', authResult.ownership);
       for (const credentialID of authResult.credentialIDs) r.login.removeEnrolledPasskey(credentialID);
       bump('passkeys', authResult.credentialIDs.length);
-      for (const principalID of authResult.principalIDs) { r.enrollment.cancelEnrolment(principalID); r.enrollment.dropHandle(principalID); }
+      for (const principalID of authResult.principalIDs) {
+        r.enrollment.cancelEnrolment(principalID);
+        r.enrollment.dropHandle(principalID);
+        if (r.reviewPrincipals.get(principalID) !== null) {
+          r.reviewPrincipals.delete(principalID);
+          bump('review_invitations', 1);
+        }
+        const proposalKey = 'principal:' + principalID;
+        if (r.reviewProposals.get(proposalKey) !== null) {
+          r.reviewProposals.delete(proposalKey);
+          bump('review_proposals', 1);
+        }
+      }
       bump('mandate_bindings', r.bindings.deleteHousehold(household));
       const journalResult = r.journal.deleteHousehold(household);
       bump('operations', journalResult.operations);

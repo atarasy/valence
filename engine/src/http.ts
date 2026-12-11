@@ -293,9 +293,9 @@ export function createApp(
   // deployment that runs one answers for that surface and not the other.
   roles: ReadonlySet<Role> = new Set<Role>(["engine", "hub"])
 ) {
-  return async function handle(request: Request): Promise<Response> {
+  return async function handle(request: Request, authenticatedPresenter?: string): Promise<Response> {
     try {
-      return await route(engine, hub, roles, request);
+      return await route(engine, hub, roles, request, authenticatedPresenter);
     } catch (err) {
       if (err instanceof ValenceError) {
         return json({ error: err.code, message: err.message, ...(err.detail ?? {}) }, err.status);
@@ -364,7 +364,8 @@ async function route(
   engine: ValenceEngine,
   hub: Hub,
   roles: ReadonlySet<Role>,
-  request: Request
+  request: Request,
+  authenticatedPresenter?: string
 ): Promise<Response> {
   const { recovery, approvals, permissions, registry, deliveries } = hub;
   // Question 48. Every offer this route answers with carries what its collection named each line.
@@ -573,6 +574,7 @@ async function route(
         [
           "binding",
           "household",
+          "presenter",
           "purpose",
           "config_version",
           "expires_at",
@@ -624,7 +626,12 @@ async function route(
       if (giverRaw !== undefined && giverRaw !== null && typeof giverRaw !== "string") {
         throw badRequest("malformed", "giver must be a string");
       }
+      const namedPresenter = raw.presenter === undefined ? undefined : requireString(raw, "presenter", "offer");
+      if (authenticatedPresenter !== undefined && namedPresenter !== undefined && namedPresenter !== authenticatedPresenter) {
+        throw badRequest("presenter_mismatch", "the requested presenter differs from the authenticated presenter");
+      }
       const offer = engine.createOffer({
+        presenter: authenticatedPresenter ?? namedPresenter,
         price_band: priceBand,
         giver: (giverRaw as string | undefined) ?? null,
         binding: requireEnum(raw, "binding", "offer", BINDINGS),
@@ -1275,6 +1282,25 @@ async function route(
 
   if (parts[0] === "households" && parts[2] === "settled") {
     const household = segment(parts[1]!);
+    if (method === "POST" && parts.length === 4 && parts[3] === "reserve") {
+      if (!reportAuthenticated(hub, request)) throw unauthenticatedReport("only the engine reserves a payer's daily capacity");
+      const raw = strict(await body(request), ["offer", "household", "amount", "settled_at", "since", "ceiling"], "daily reservation");
+      const claimed = requireString(raw, "household", "daily reservation");
+      const at = Date.now(), day = 86_400_000, since = Math.floor(at / day) * day;
+      const settled_at = requireInteger(raw, "settled_at", "daily reservation", 0);
+      const amount = requireInteger(raw, "amount", "daily reservation", 1);
+      const supplied = raw.ceiling === null ? null : requireInteger(raw, "ceiling", "daily reservation", 0);
+      if (claimed !== household || raw.since !== since || Math.floor(settled_at / day) * day !== since ||
+          !Number.isSafeInteger(amount) || (supplied !== null && !Number.isSafeInteger(supplied))) {
+        throw badRequest("malformed", "invalid settlement day, household or amount");
+      }
+      const live = tightestDailyCeiling(engine.mandates.forHousehold(household), at);
+      const ceiling = supplied === null ? live : live === null ? supplied : Math.min(live, supplied);
+      return json(engine.householdLedger.reserveDaily({
+        offer: requireString(raw, "offer", "daily reservation"), household, amount, settled_at, since, ceiling,
+      }), 201);
+    }
+    if (parts.length !== 3) throw notFound("no settlement route");
     if (method === "GET") {
       const since = Number(url.searchParams.get("since") ?? "0");
       if (!Number.isFinite(since)) {
@@ -1298,15 +1324,12 @@ async function route(
         // household would write one person's settlement into another's day.
         throw badRequest("malformed", "the body names another household");
       }
-      return json(
-        engine.householdLedger.record({
-          offer: requireString(raw, "offer", "settled"),
-          household,
-          amount: requireInteger(raw, "amount", "settled", 0),
-          settled_at: requireInteger(raw, "settled_at", "settled", 0),
-        }),
-        201
-      );
+      const offer = requireString(raw, "offer", "settled");
+      const amount = requireInteger(raw, "amount", "settled", 0);
+      if (roles.size === 1 && amount > 0 && !engine.householdLedger.hasDailyReservation(offer)) {
+        throw conflict("daily_reservation_required", "no daily reservation exists for this settlement");
+      }
+      return json(engine.householdLedger.record({ offer, household, amount, settled_at: requireInteger(raw, "settled_at", "settled", 0) }), 201);
     }
   }
 
@@ -1373,6 +1396,7 @@ async function route(
         assertions,
         keyOf: (key) => engine.publicKeyFor(key),
         relyingPartyId: engine.relyingPartyId,
+        expectedOrigins: engine.assertionOrigins,
       }),
       201
     );
@@ -1483,7 +1507,8 @@ async function route(
     if (method === "POST") {
       const household = segment(parts[1]);
       const { at, sent } = await readSignedRequest(request, "this export");
-      checkHouseholdSignature(engine, household, canonicalExport(household, engine.relyingPartyId, at), at, sent);
+      const generation = engine.householdSignatureGeneration(household);
+      checkHouseholdSignature(engine, household, canonicalExport(household, engine.relyingPartyId, at, generation), at, sent);
       await engine.settleWhatOwesNothing(household);
       return json(exportNode(engine, recovery, permissions, engine.mandates, deliveries, household, Date.now(), hub.quotes));
     }
@@ -1509,7 +1534,10 @@ async function route(
   if (parts[0] === "households" && parts[1] && parts[2] === "leave") {
     const household = segment(parts[1]);
     const leaveContext = { engine, recovery, permissions, mandates: engine.mandates, deliveries, approvals: hub.approvals, quotes: hub.quotes };
-    if (method === "GET") return json({ household, blockers: leaveBlockers(leaveContext, household, Date.now()) });
+    if (method === "GET") {
+      const generation = engine.householdSignatureGeneration(household);
+      return json({ household, blockers: leaveBlockers(leaveContext, household, Date.now()), ...(generation === undefined ? {} : { generation }) });
+    }
     if (method === "POST") {
       // §14.3. Over HTTP the household signs; the member API holds its own
       // signature and calls the library instead. Without this the hub in front

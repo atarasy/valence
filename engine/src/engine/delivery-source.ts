@@ -1,4 +1,5 @@
 import { unprocessable } from "../common/errors.js";
+import { remoteBase, remoteFetch, remoteText } from "./remote-http.js";
 import type { Delivery } from "../hub/delivery.js";
 
 /**
@@ -41,16 +42,20 @@ export class LocalDeliveries implements DeliverySource {
  * and the reason `RemoteMandates` refuses the same way.
  */
 export class RemoteDeliveries implements DeliverySource {
+  private readonly base: string;
   constructor(
-    private readonly base: string,
+    base: string,
     private readonly fetchImpl: typeof fetch = fetch
-  ) {}
+  ) {
+    this.base = remoteBase(base);
+  }
 
   async find(offer: string): Promise<Delivery | undefined> {
     let response: Response;
     try {
-      response = await this.fetchImpl(
-        `${this.base.replace(/\/+$/, "")}/offers/${encodeURIComponent(offer)}/delivery`,
+      response = await remoteFetch(
+        this.fetchImpl,
+        `${this.base}/offers/${encodeURIComponent(offer)}/delivery`,
         { headers: { accept: "application/json" } }
       );
     } catch (err) {
@@ -60,16 +65,18 @@ export class RemoteDeliveries implements DeliverySource {
       );
     }
     if (response.status === 404) {
+      void response.body?.cancel().catch(() => {});
       // The hub answered and holds none. An offer with no delivery recorded is
       // an ordinary state before the parcel goes out.
       return undefined;
     }
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw unprocessable(
         "hub_refused",
         `the hub answered ${response.status} for the delivery of ${offer}`
       );
     }
-    return (await response.json()) as Delivery;
+    return JSON.parse(await remoteText(response)) as Delivery;
   }
 }

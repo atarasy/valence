@@ -128,6 +128,9 @@ export function openStatementAuthorisations(path: string, options: Policy) {
   }
   return {
     initialise() { return run(() => null); },
+    resolveSession(token: string) {
+      return unit.run((_store, database) => openMemberAuthority(database, { ...scope, maxSessionLifetimeMs: policy.maxSessionLifetimeMs, now: clock }).resolveSession(token));
+    },
     prepare(token: string, input: { offer: string; disputed: string[] }) {
       const fixed = structuredClone(input);
       if (!fixed || Object.keys(fixed).sort().join(',') !== 'disputed,offer') throw new Error('Invalid statement input'); identifier(fixed.offer);

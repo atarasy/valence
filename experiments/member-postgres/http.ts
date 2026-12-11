@@ -10,7 +10,8 @@ import { openStatementAuthorisations } from './statement-authorisation.ts';
 import { openMandateCeremony } from './mandate-ceremony.ts';
 import { openMandateChanges } from './mandate-changes.ts';
 import type { Assertion } from '../../engine/src/shared/decisions.ts';
-import { memberTransport } from '../member-login/transport.ts';
+import { ceremonyReply, memberTransport } from '../member-login/transport.ts';
+import { beginLogin, takeLoginChallenge } from './login-challenges.ts';
 import { presentAfterSigning, retryReviewPresentation } from './review-shop.ts';
 import { memberReadBoundary } from '../member-read/gate.ts';
 import { createApp } from '../../engine/src/http.ts';
@@ -20,7 +21,7 @@ import { ApprovalDesk } from '../../engine/src/hub/approval.ts';
 import { openPermissionRequests } from './permission-requests.ts';
 import { openPrivateNode, PrivateNodeError } from './private-node.ts';
 import { openMemberRecovery, MemberRecoveryError, type MemberRecoveryNotifier } from './member-recovery.ts';
-import { openMemberHostMove, MemberHostMoveError } from './member-host-move.ts';
+import { openMemberHostMove, pinHostMoveTrust, MemberHostMoveError, type HostMoveTrust } from './member-host-move.ts';
 import { openMemberLeave, MemberLeaveError } from './member-leave.ts';
 import { openMemberRefresh, MemberRefreshError, type MemberRefreshNotifier } from './member-refresh.ts';
 import { openMemberAndroidRefresh, MemberAndroidRefreshError, type MemberAndroidRefreshNotifier } from './member-android-refresh.ts';
@@ -30,6 +31,34 @@ import type { PreparedAssertion } from './login.ts';
 import { presenterRequest } from './presenter-http.ts';
 import { badRequest, ValenceError } from '../../engine/src/common/errors.ts';
 const json=(status:number,error:string)=>Response.json({error},{status,headers:{'cache-control':'no-store','x-content-type-options':'nosniff'}});
+const jsonHeaders={'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'};
+function streamExport(contents:string,signal:AbortSignal,released:()=>void):ReadableStream<Uint8Array>{
+ const encoder=new TextEncoder();
+ let offset=0,finished=false,abort:()=>void;
+ function finish(){
+  if(finished)return;
+  finished=true;
+  signal.removeEventListener('abort',abort);
+  released();
+ }
+ return new ReadableStream({
+  start(controller){
+   abort=()=>{finish();controller.error(signal.reason);};
+   if(signal.aborted)abort();
+   else signal.addEventListener('abort',abort,{once:true});
+  },
+  pull(controller){
+   let end=Math.min(offset+64*1024,contents.length);
+   const boundary=contents.charCodeAt(end-1);
+   // Preserve supplementary Unicode characters crossing two chunks.
+   if(end<contents.length&&boundary>=0xd800&&boundary<=0xdbff)end--;
+   controller.enqueue(encoder.encode(contents.slice(offset,end)));
+   offset=end;
+   if(offset===contents.length){controller.close();finish();}
+  },
+  cancel(){finish();},
+ });
+}
 // §14.3's prepare/submit carry the refused blockers alongside the error code, which the generic `json` above has no room for.
 const jsonLeave=(status:number,error:string,blockers?:{kind:string;id:string}[])=>Response.json(blockers?{error,blockers}:{error},{status,headers:{'cache-control':'no-store','x-content-type-options':'nosniff'}});
 const authPaths=['/auth/enrollment/options','/auth/enrollment/verify','/auth/login/options','/auth/login/verify','/auth/session','/auth/logout'];
@@ -38,12 +67,14 @@ async function body(request:Request,max:number,timeout:number){
  try{return await Promise.race([(async()=>{const chunks:Uint8Array[]=[];let n=0;while(true){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;if(n>max)throw new Error('Body limit');chunks.push(value);}return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));})(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Body timeout')),timeout);})]);}
  finally{if(timer)clearTimeout(timer);void reader.cancel().catch(()=>{});}
 }
-export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input:MemberRuntimeConfig,now=Date.now,{allowHostMoves=false}: {allowHostMoves?:boolean}={}){
+export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input:MemberRuntimeConfig,now=Date.now,{hostMoveTrust}: {hostMoveTrust?:HostMoveTrust}={}){
  const identity=memberRuntimeIdentity(input),c=identity.config;
  if(deployment.environment!==c.environment||deployment.origin!==c.origin)throw new Error('Deployment scope mismatch');
  const unit=postgresStore(pool,deployment);
+ const trust=hostMoveTrust&&pinHostMoveTrust(hostMoveTrust);
+ const allowHostMoves=trust!==undefined;
  function binding(store:Parameters<Parameters<typeof unit.run>[0]>[0]){const config=store.map<typeof identity>('member_config'),old=config.get('current');if(old&&(old.profile!==identity.profile||old.fingerprint!==identity.fingerprint||memberRuntimeIdentity(old.config).fingerprint!==identity.fingerprint))throw new Error('Bound runtime mismatch');if(!old)config.set('current',identity);}
- await unit.run(binding);let pending=0;
+ await unit.run(binding);let pending=0,streamingExports=0;
   return {descriptor:{...deployment,fingerprint:identity.fingerprint},
    /**
     * Trusted worker boundary. The notifier must make `notice.id` idempotent and
@@ -87,12 +118,13 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
    if(!['GET','POST'].includes(request.method))return json(405,'method_not_allowed');
    pending++;
    try{
+    const peer=createHash('sha256').update(context.peer).digest('hex');
     const admitted=await unit.run(store=>{
      binding(store);const budgets=store.map<{until:number;used:number}>('member_admission'),at=now();
      for(const [key,value]of budgets)if(value.until<=at)budgets.delete(key);
-     const key=createHash('sha256').update(context.peer).digest('hex'),value=budgets.get(key)??{until:at+c.budgetWindowMs,used:0};
-     if(value.used>=c.maximumRequests)return false;if(!budgets.has(key)&&budgets.size>=Math.min(c.maximumTrackedTokens,500))return false;
-     budgets.set(key,{...value,used:value.used+1});return true;
+     const value=budgets.get(peer)??{until:at+c.budgetWindowMs,used:0};
+     if(value.used>=c.maximumRequests)return false;if(!budgets.has(peer)&&budgets.size>=Math.min(c.maximumTrackedTokens,500))return false;
+     budgets.set(peer,{...value,used:value.used+1});return true;
     },'admission');if(!admitted)return json(429,'rate_limited');
     let inputBody:unknown,bytes:string|undefined;
     if(request.method==='POST'){
@@ -100,8 +132,26 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
      try{inputBody=await body(request,hostMove?Math.max(c.maximumBodyBytes,6_000_000):c.maximumBodyBytes,c.bodyTimeoutMs);bytes=JSON.stringify(inputBody);}catch{return json(400,'invalid_body');}
     }
     if(request.signal.aborted)return json(400,'request_aborted');
+    const loginPost=request.method==='POST'&&!url.search;
+    const length=request.headers.get('content-length');
+    if(loginPost&&['/auth/login/options','/auth/login/verify'].includes(url.pathname)&&length!==null&&(!/^\d+$/.test(length)||Number(length)>c.maximumBodyBytes))return json(400,'invalid_body');
+    if(loginPost&&url.pathname==='/auth/login/options'&&inputBody&&typeof inputBody==='object'&&!Array.isArray(inputBody)&&!Object.keys(inputBody).length){
+     const windows=Math.ceil(c.maximumLifetimeMs/c.budgetWindowMs)+1;
+     const slots=Math.min(4000,windows*Math.min(c.maximumTrackedTokens,500));
+     const options=await unit.run(store=>{
+      binding(store);
+      return beginLogin(store,peer,c.rpID,now(),c.maximumLifetimeMs,slots);
+     },'login-admission');
+     if(!options)return json(429,'rate_limited');
+     return Response.json(options,{headers:{'cache-control':'no-store','x-content-type-options':'nosniff'}});
+    }
+    const ceremony=loginPost&&url.pathname==='/auth/login/verify'&&ceremonyReply(inputBody)?inputBody:undefined;
+    const claimed=ceremony&&await unit.run(store=>{
+     binding(store);
+     return takeLoginChallenge(store,ceremony.id,now());
+    },'login-admission');
     const fixed=new Request(request.url,{method:request.method,headers:request.headers,...(bytes===undefined?{}:{body:bytes})});
-    const essential=!!leave||recovery||!!cancelMove||['/auth/logout','/auth/login/options','/auth/login/verify'].includes(url.pathname);
+    const essential=!!leave||recovery||!!cancelMove||['/auth/logout','/auth/login/verify'].includes(url.pathname);
     const result=await unit.run(async store=>{
      binding(store);const r=memberRuntime(store,c,now);
      if(presenter)return presenterRequest(r,{quotes:r.quotes,deliveries:r.deliveries,registry:new Registry(store),recovery:new RecoveryRegister(store),approvals:new ApprovalDesk(store),permissions:new PermissionLedger(store)},fixed,inputBody);
@@ -109,7 +159,7 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
       if(url.search)return {status:404,body:JSON.stringify({error:'operation_unavailable'})};
       if(hostMove){
        const token=request.headers.get('authorization')?.match(/^Bearer (amr1_[A-Za-z0-9_-]{43})$/)?.[1];if(!token)return {status:401,body:JSON.stringify({error:'unauthorised'})};
-       const api=openMemberHostMove(r,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs}),path=url.pathname;
+       const api=openMemberHostMove(r,{origin:c.origin,rpID:c.rpID,maximumLifetimeMs:c.maximumLifetimeMs,trust}),path=url.pathname;
        if(cancelMove){
         if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).length)throw new MemberHostMoveError(400,'invalid_host_move');
         api.cancel(token,cancelMove[1]!);
@@ -125,8 +175,8 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
         return {status:201,body:JSON.stringify(api.prepareExport(token,(inputBody as {targetOrigin:unknown}).targetOrigin,node,privateApi.list(token).records))};
        }
        if(path==='/member/host-move/import'&&request.method==='POST'){
-        if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).sort().join(',')!=='archive,digest,privateRecords')throw new MemberHostMoveError(400,'invalid_host_move');
-        const supplied=inputBody as {archive:unknown;digest:unknown;privateRecords:unknown},decoded=api.inspectArchive(token,supplied.archive,supplied.digest),node=validateNodeImport(decoded.archive.node,decoded.archive.household);
+        if(!inputBody||typeof inputBody!=='object'||Array.isArray(inputBody)||Object.keys(inputBody).sort().join(',')!=='archive,digest,privateRecords,sourceProof')throw new MemberHostMoveError(400,'invalid_host_move');
+        const supplied=inputBody as {archive:unknown;digest:unknown;privateRecords:unknown;sourceProof:unknown},decoded=api.inspectArchive(token,supplied.archive,supplied.digest,supplied.sourceProof),node=validateNodeImport(decoded.archive.node,decoded.archive.household);
         validateArchiveDependencies(node,r.engine);
         if(!Array.isArray(supplied.privateRecords)||supplied.privateRecords.length!==decoded.archive.privateRecords.length)throw new MemberHostMoveError(400,'invalid_host_move');
         const source=decoded.archive.privateRecords as {id:string;revision:number;updatedAt:number}[],target=supplied.privateRecords as {id?:unknown;revision?:unknown;updatedAt?:unknown}[];
@@ -337,7 +387,8 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
       let owner:{household:string;presenter?:string};try{if(resource.kind==='offer'){const o=r.engine.mustGet(resource.id);owner={household:o.household,presenter:o.presenter};}else owner={household:r.engine.mandates.mustGet(resource.id).household};}catch{r.authority.invalidateResource(resource);return;}
       try{r.authority.bindResource(resource,owner);}catch{r.authority.invalidateResource(resource);return;}return r.authority.ownerOf(resource);
      },next:createApp(r.engine,hub)});
-     const reply=await memberTransport({...r,read,admit:async()=>true,maxBodyBytes:c.maximumBodyBytes})(fixed,context);
+     const login={scope:r.login.scope,finish:(id:string,response:PreparedAssertion)=>r.login.finish(id,response,claimed)};
+     const reply=await memberTransport({...r,login,read,admit:async()=>true,maxBodyBytes:c.maximumBodyBytes})(fixed,context);
      return {status:reply.status,body:await reply.text()};
     },essential?'essential':'member');
     // The signature above already committed. Presenting the review proposal
@@ -376,8 +427,15 @@ export async function openPostgresMemberHTTP(pool:Pool,deployment:Identity,input
       }
      }
     }
-    if(Buffer.byteLength(result.body)>(hostMove?8_000_000:1_048_576))return json(503,'response_unavailable');
-    return new Response(result.status===204?null:result.body,{status:result.status,headers:{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff'}});
+    if(Buffer.byteLength(result.body)>(hostMove?8_000_000:1_048_576)){
+     const exportResponse=result.status===200&&request.method==='GET'&&(accountExport||url.pathname==='/presenter/export');
+     if(!exportResponse||streamingExports>=Math.min(c.maximumPending,4))return json(503,'response_unavailable');
+     streamingExports++;
+     const signal=AbortSignal.any([request.signal,AbortSignal.timeout(60_000)]);
+     const stream=streamExport(result.body,signal,()=>{streamingExports--;});
+     return new Response(stream,{status:result.status,headers:jsonHeaders});
+    }
+    return new Response(result.status===204?null:result.body,{status:result.status,headers:jsonHeaders});
    }catch(error){if(androidRefresh&&error instanceof MemberAndroidRefreshError)return json(error.status,error.code);if(refresh&&error instanceof MemberRefreshError)return json(error.status,error.code);if(hostMove&&error instanceof MemberHostMoveError)return json(error.status,error.code);if((recovery||hostMove)&&error instanceof MemberRecoveryError)return json(error.status,error.code);if(privateNode&&error instanceof PrivateNodeError)return json(error.status,error.code);if(leave&&error instanceof MemberLeaveError)return jsonLeave(error.status,error.code,error.blockers);if((mandateChanges||leave)&&error instanceof ValenceError)return json(error.status,error.code);return json(error instanceof StoreError||/^[A-Z0-9]{5}$/.test((error as {code?:string}).code??'')?503:member?404:503,'request_unavailable');}finally{pending--;}
   }
  };

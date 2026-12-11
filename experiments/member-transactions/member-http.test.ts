@@ -57,6 +57,13 @@ test('token request budgets body bounds and cancellation are enforced',async()=>
  expect((await s.app.fetch(s.req('/member/operations/'+p.operationID+'/outcome'))).status).toBe(429);
  const bounded=await setup({maximumBodyBytes:8});expect((await bounded.app.fetch(bounded.req('/member/statements/prepare',{offer:'x'.repeat(100),disputed:[]}))).status).toBe(400);
 });
+test('a refused session leaves the available session budget for a signed-in member',async()=>{
+ const s=await setup({maximumTrackedTokens:1});
+ const unknown='amr1_'+'a'.repeat(43);
+ const refused=await s.app.fetch(s.req('/member/statements/prepare',{},unknown));
+ expect(refused.status).toBe(404);
+ await s.prepare();
+});
 test('owned committed outcome refuses corrupted receipt rather than reporting success',async()=>{
  const s=await setup(),p=await s.prepare(),route='/member/operations/'+p.operationID;
  expect((await s.app.fetch(s.req(route+'/submit',{assertion:loginResponse(s.pair,s.input.credential,s.user,p.publicKey.challenge,2)}))).status).toBe(200);

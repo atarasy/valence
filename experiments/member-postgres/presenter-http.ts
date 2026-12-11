@@ -7,6 +7,7 @@ type Runtime=ReturnType<typeof memberRuntime>;
 type Credential={presenter:string;displayName?:string;revoked:number;issuedAt:number};
 type Reply={status:number;body:string};
 const TOKEN=/^apr1_[A-Za-z0-9_-]{43}$/;
+const CREDENTIAL_LIFETIME = 90 * 24 * 60 * 60 * 1000;
 const reply=(status:number,body:unknown):Reply=>({status,body:JSON.stringify(body)});
 function identifier(value:unknown,what:string):asserts value is string{
  if(typeof value!=='string'||!value||value.length>512||/[\u0000-\u001f\u007f]/.test(value))throw new Error('Invalid '+what);
@@ -20,14 +21,34 @@ function identifier(value:unknown,what:string):asserts value is string{
 export function presenterCredentials(r:Runtime){
  const rows=records<Credential>(r.path,'member_presenter_credentials'),scope=r.path.scope;
  const digest=(token:string)=>createHash('sha256').update(JSON.stringify(['atarasy.presenter-credential.1',scope.environment,scope.audience,token])).digest('hex');
+ function revoke(presenter:string) {
+  identifier(presenter,'presenter');
+  let count=0;
+  rows.deleteWhere(row=>{
+   if(row.presenter!==presenter)return false;
+   count++;
+   return true;
+  });
+  return count;
+ }
  return {
-  resolve(token:string){if(!TOKEN.test(token))return;const row=rows.get(digest(token));return row&&row.revoked===0?row:undefined;},
+  resolve(token:string){
+   if(!TOKEN.test(token))return;
+   const row=rows.get(digest(token)),at=r.now();
+   if(row&&row.revoked===0&&Number.isSafeInteger(row.issuedAt)&&row.issuedAt<=at&&at-row.issuedAt<CREDENTIAL_LIFETIME)return row;
+  },
+  revoke,
   issue(presenter:string,displayName:string,at:number){
    identifier(presenter,'presenter');identifier(displayName,'presenter display name');
+   const expiresAt=at+CREDENTIAL_LIFETIME;
+   if(!Number.isSafeInteger(at)||at<0||!Number.isSafeInteger(expiresAt))throw new Error('Invalid credential issue time');
    // The key must already be an identity: a credential for a presenter nobody can verify would publish catalogues that never register.
    if(!r.engine.publicKeyFor(presenter))throw new Error('Presenter identity not registered');
    const token='apr1_'+randomBytes(32).toString('base64url');
-   rows.insert(digest(token),{presenter,displayName,revoked:0,issuedAt:at});
+   r.path.transaction(()=>{
+    revoke(presenter);
+    rows.insert(digest(token),{presenter,displayName,revoked:0,issuedAt:at});
+   })();
    return {presenter,displayName,token};
   },
  };
@@ -59,7 +80,7 @@ export async function presenterRequest(r:Runtime,hub:Hub,request:Request,input:u
  const presenter=credential.presenter;
  const url=new URL(request.url),parts=url.pathname.split('/').filter(Boolean).slice(1),method=request.method,app=createApp(r.engine,hub);
  const forward=async(path:string,body?:unknown,verb=method):Promise<Reply>=>{
-  const res=await app(new Request(url.origin+path,{method:verb,headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})}));
+  const res=await app(new Request(url.origin+path,{method:verb,headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})}),presenter);
   return {status:res.status,body:await res.text()};
  };
  const b=object(input);
@@ -76,7 +97,7 @@ export async function presenterRequest(r:Runtime,hub:Hub,request:Request,input:u
   const display=entry.variant?`${entry.name??product} (${entry.variant})`:entry.name??product;
   if(b.product_name!==display)return reply(422,{error:'product_name_mismatch',message:'use the product display from the current signed catalogue'});
   const {openPermissionRequests}=await import('./permission-requests.ts');
-  try{return reply(201,openPermissionRequests(r,hub.permissions).issueDuplicateCheck({household:b.household as string,product,productName:display,requester:{id:presenter,name:credential.displayName},reviewExpiresAt:b.review_expires_at as number,accessExpiresAt:b.access_expires_at as number}));}
+  try{return reply(201,openPermissionRequests(r,hub.permissions).issueDuplicateCheck({household:b.household as string,product,merchant:entry.merchant,productName:display,requester:{id:presenter,name:credential.displayName},reviewExpiresAt:b.review_expires_at as number,accessExpiresAt:b.access_expires_at as number}));}
   catch{return reply(422,{error:'request_unavailable',message:'the permission request could not be opened'});}
  }
  if(parts.length===3&&parts[0]==='permission-requests'&&parts[2]==='duplicate-check'&&method==='POST'){

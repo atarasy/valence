@@ -60,11 +60,9 @@ Conformance tests live in the Ataraxia repository. **The suites are written**, a
 
 ## The reference engine
 
-[`engine/`](engine/) implements the digital and physical bindings. It exists so the conformance suites have a subject, and it is not the hub: a member opens Atarasy, and this is the engine underneath an offer. Storage is in memory by default, with persistence available through `VALENCE_DB`. It has no authentication or identity root and should not be deployed.
+[`engine/`](engine/) implements the digital and physical bindings for conformance testing. Storage is in memory by default, with persistence available through `VALENCE_DB`. Its standalone listener requires an operator token on loopback. Member and presenter authentication belongs to the hosted composition.
 
-**Bun 1.2.19**, everywhere this repository or its siblings are run: a newer Bun rewrites `bun.lock` on install, which is a change to the repository. `bun install --frozen-lockfile` in each package that has a lockfile refuses to make that change silently.
-
-Use Bun 1.4.5 or a later compatible security release. For a project-local runtime, unpack the appropriate archive from the [Bun 1.4.5 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) into a separate directory and put it first on `PATH`.
+Use Bun 1.4.5 or a later compatible 1.x security release. For a project-local runtime, unpack the appropriate archive from the [Bun 1.4.5 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) into a separate directory and put it first on `PATH`. Run `bun install --frozen-lockfile` in each package with a lockfile so mismatched dependencies stop the install.
 
 Working across the Atarasy concept means four repositories — [`atarasy/valence`](https://github.com/atarasy/valence) (this one), [`atarasy/atarasy`](https://github.com/atarasy/atarasy), [`atarasy/ataraxia`](https://github.com/atarasy/ataraxia) and [`VoxTechnologies/vox`](https://github.com/VoxTechnologies/vox) (private) — and they are read as siblings: `git clone` each into one parent directory of your choosing (for example `~/Documents/GitHub`, or a fresh directory made for a walkthrough); each checkout keeps its repository's own name (`valence`, `atarasy`, `ataraxia`, `vox`) inside that parent. `engine/scripts/conformance.sh` prefers a sibling `ataraxia/tests` next to this repository's parent when one exists, and otherwise falls back to `~/Documents/GitHub/ataraxia/tests`; `experiments/`'s relative imports across packages assume the same side-by-side layout. Set `ATARAXIA_TESTS` to override either default.
 

@@ -2,7 +2,7 @@ import { attachDatabasePool } from '@vercel/functions';
 import { isIP } from 'node:net';
 import { createPool } from '../store.ts';
 import { openPostgresMemberHTTP } from '../http.ts';
-import type { MemberRuntimeConfig } from '../config.ts';
+import { supportedBunVersion, type MemberRuntimeConfig } from '../config.ts';
 const unavailable=()=>Response.json({error:'temporarily_unavailable'},{status:503,headers:{'cache-control':'no-store'}});
 /**
  * Messages this package throws itself, on the path a cold start or a request
@@ -17,6 +17,7 @@ const SAFE_STARTUP_MESSAGES=new Set([
  'Bound runtime mismatch', // http.ts: the running build's runtime profile no longer matches member_config/current
  'Deployment scope mismatch', // http.ts: the deployed identity's environment/origin does not match the runtime config
  'Hosted configuration unavailable', // this file: VERCEL!=='1' or DATABASE_URL missing
+ 'Hosted Bun runtime unsupported',
  'Invalid member runtime', // config.ts: memberRuntimeIdentity() rejected the shape of config.json
  'Invalid member runtime limits', // config.ts: a numeric limit in config.json is not a positive safe integer
  'PostgreSQL writer fenced', // store.ts: the control row is missing, disabled, or at a different epoch/scope
@@ -40,6 +41,8 @@ export function failureReason(error:unknown):string {
  */
 export function memberEntry(deploymentID:string,config:MemberRuntimeConfig,aasa:unknown,pages:Readonly<Record<string,string>>={}){
 const c=config,identity={id:deploymentID,environment:c.environment,origin:c.origin,epoch:1};
+const bunVersion=process.versions.bun;
+let runtimeReported=false;
 let app:Promise<Awaited<ReturnType<typeof openPostgresMemberHTTP>>>|undefined;
 function runtime(){
  if(app)return app;
@@ -55,6 +58,12 @@ return {async fetch(request:Request){
   // Vercel-controlled header; this entry is only valid behind the Vercel ingress.
   const peer=request.headers.get('x-vercel-forwarded-for')??'';
   if(!isIP(peer))return unavailable();
+  if(!runtimeReported){
+   if(!supportedBunVersion(bunVersion))throw new Error('Hosted Bun runtime unsupported');
+   // The provider's runtime log metadata identifies the deployment that emitted this version.
+   console.info(`Hosted Bun runtime: ${bunVersion}`);
+   runtimeReported=true;
+  }
   if(url.pathname==='/.well-known/apple-app-site-association'){
    if(!['GET','HEAD'].includes(request.method))return new Response(null,{status:405});
    return new Response(request.method==='HEAD'?null:JSON.stringify(aasa),{status:200,headers:{'content-type':'application/json','cache-control':'public, max-age=3600','x-content-type-options':'nosniff'}});

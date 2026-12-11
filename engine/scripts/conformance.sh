@@ -2,9 +2,8 @@
 # Start the reference implementation, seed a presenter catalogue, and run the
 # Ataraxia conformance suites against it over HTTP.
 #
-# The suites import nothing from this repository. Everything they need arrives
-# as the six environment variables exported below, which is what lets the same
-# suites run against an implementation written in any language.
+# The suites import nothing from this repository. Their fixture settings arrive
+# through the environment, so they can target an implementation in any language.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +24,7 @@ if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65235 )); then
   exit 1
 fi
 BASE="http://localhost:${PORT}"
+REFERENCE_TOKEN="$(openssl rand -hex 32)"
 
 # Four servers listen, on PORT and the next three hundreds. A stray listener on
 # a side port answers the role-split probes instead of this run's server, which
@@ -68,7 +68,7 @@ trap 'exit 129' HUP
 trap 'exit 141' PIPE
 
 cd "$HERE"
-env -i PATH="$PATH" PORT="$PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+env -i PATH="$PATH" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" PORT="$PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
   bun --no-env-file src/server.ts > "$run_dir/combined.log" 2>&1 &
 SERVER_PID=$!
 children+=("$SERVER_PID")
@@ -82,7 +82,7 @@ SECOND="http://localhost:${SECOND_PORT}"
 # so a mandate version signed for the first does not verify there, which is
 # what a move makes a household do again.
 SECOND_RP_ID="second.conformance.example"
-env -i PATH="$PATH" PORT="$SECOND_PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID="$SECOND_RP_ID" VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+env -i PATH="$PATH" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" PORT="$SECOND_PORT" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID="$SECOND_RP_ID" VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
   bun --no-env-file src/server.ts > "$run_dir/second.log" 2>&1 &
 SECOND_PID=$!
 children+=("$SECOND_PID")
@@ -106,12 +106,12 @@ REPORT_TOKEN="$(openssl rand -hex 32)"
 # it does not own. The URL is known before either starts, and the engine only
 # calls it when an offer needs a protection, so the order of these two lines
 # does not matter.
-env -i PATH="$PATH" PORT="$ENGINE_ONLY_PORT" VALENCE_ROLES=engine VALENCE_HUB_URL="$HUB_ONLY" VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+env -i PATH="$PATH" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" PORT="$ENGINE_ONLY_PORT" VALENCE_ROLES=engine VALENCE_HUB_URL="$HUB_ONLY" VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
   bun --no-env-file src/server.ts > "$run_dir/engine.log" 2>&1 &
 ENGINE_ONLY_PID=$!
 children+=("$ENGINE_ONLY_PID")
 
-env -i PATH="$PATH" PORT="$HUB_ONLY_PORT" VALENCE_ROLES=hub VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
+env -i PATH="$PATH" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" PORT="$HUB_ONLY_PORT" VALENCE_ROLES=hub VALENCE_ENGINE_REPORT_TOKEN="$REPORT_TOKEN" VALENCE_RECOVERY_GRACE_DAYS=0 VALENCE_RP_ID=conformance.example VALENCE_EXPLORATION_RATE="${VALENCE_EXPLORATION_RATE:-0.2}" \
   bun --no-env-file src/server.ts > "$run_dir/hub.log" 2>&1 &
 HUB_ONLY_PID=$!
 children+=("$HUB_ONLY_PID")
@@ -130,7 +130,7 @@ ready "$SECOND_PID" "$SECOND_PORT" "$run_dir/second.log"
 ready "$ENGINE_ONLY_PID" "$ENGINE_ONLY_PORT" "$run_dir/engine.log"
 ready "$HUB_ONLY_PID" "$HUB_ONLY_PORT" "$run_dir/hub.log"
 
-SEED_OUT="$(env -i PATH="$PATH" BASE="$BASE" bun --no-env-file scripts/seed.ts)"
+SEED_OUT="$(env -i PATH="$PATH" BASE="$BASE" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" VALENCE_CONFORMANCE_ORIGINS="$BASE" bun --no-env-file --preload ./scripts/conformance-auth.ts scripts/seed.ts)"
 EDGE="$(printf '%s\n' "$SEED_OUT" | sed -n 1p)"
 MANDATE_KEY="$(printf '%s\n' "$SEED_OUT" | sed -n 2p)"
 SEED_KEYS="$(printf '%s\n' "$SEED_OUT" | sed -n 3p)"
@@ -154,19 +154,23 @@ CATALOGUE_TAMPER_STATUS="$(printf '%s\n' "$SEED_OUT" | sed -n 15p)"
 # The receiving host needs the same catalogue, or an imported offer names a
 # config version it has never seen.
 # The same keys on the second host, or nothing that moved there would verify.
-env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" VALENCE_RP_ID="$SECOND_RP_ID" BASE="$SECOND" bun --no-env-file scripts/seed.ts > /dev/null
+env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" VALENCE_RP_ID="$SECOND_RP_ID" BASE="$SECOND" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" VALENCE_CONFORMANCE_ORIGINS="$SECOND" bun --no-env-file --preload ./scripts/conformance-auth.ts scripts/seed.ts > /dev/null
 # §13.1. The role-split pair is seeded as one implementation across two
 # parties: the presenter's writes go to the engine, the person's to the hub.
 # Without this the roles suite can only ask who answers, never whether the
 # answer has anything behind it.
-env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" BASE="$ENGINE_ONLY" HUB_BASE="$HUB_ONLY" bun --no-env-file scripts/seed.ts > /dev/null \
+env -i PATH="$PATH" SEED_KEYS="$SEED_KEYS" BASE="$ENGINE_ONLY" HUB_BASE="$HUB_ONLY" VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" VALENCE_CONFORMANCE_ORIGINS="$ENGINE_ONLY,$HUB_ONLY" bun --no-env-file --preload ./scripts/conformance-auth.ts scripts/seed.ts > /dev/null \
   || echo "the role-split pair could not be seeded; roles/ will say so" >&2
 
 cd "$TESTS"
 read -r -a suites <<< "${SUITES:-absence floor silence lineage opacity binding machine exit approval permissions registry roles merchant-exit disclosure}"
 env -i PATH="$PATH" \
 VALENCE_BASE_URL="$BASE" \
+VALENCE_DISPOSABLE_FIXTURES=1 \
+VALENCE_REFERENCE_TOKEN="$REFERENCE_TOKEN" \
+VALENCE_CONFORMANCE_ORIGINS="$BASE,$SECOND,$ENGINE_ONLY,$HUB_ONLY" \
 VALENCE_CONFIG_VERSION="cfg-conformance" \
+VALENCE_FIXTURE_PRESENTER="reference-merchant" \
 VALENCE_HOUSEHOLD="$SEED_HOUSEHOLD" \
 VALENCE_MANDATE="$SEED_MANDATE" \
 VALENCE_MANDATE_KEY="$MANDATE_KEY" \
@@ -197,4 +201,4 @@ VALENCE_PRICES_LATER='{"tea-a":9900,"tea-b":900,"coffee-a":1500,"miso-a":700,"no
 VALENCE_CONFIG_VERSION_NAMED="$NAMED_CONFIG_VERSION" \
 VALENCE_PRODUCT_NAMED="$NAMED_PRODUCT" \
 VALENCE_CATALOGUE_TAMPER_STATUS="$CATALOGUE_TAMPER_STATUS" \
-  bun --no-env-file test "${suites[@]}"
+  bun --no-env-file test --preload "$HERE/scripts/conformance-auth.ts" "${suites[@]}"

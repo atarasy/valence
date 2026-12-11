@@ -57,10 +57,10 @@ function split(fields: Partial<Mandate> = {}) {
   };
   const { engine, ledger, deliveries } = makeEngine({ isInNetwork: () => true });
   engine.registerIdentity(GIVER.household, GIVER.pem);
-  engine.readMandatesFrom(new RemoteMandates("http://hub.example", fetchImpl as never));
+  engine.readMandatesFrom(new RemoteMandates("https://hub.example", fetchImpl as never));
 
   const record = async (m: Mandate, who: string, key: (b: Buffer) => string) => {
-    const answer = await hub(new Request("http://hub.example/_node/mandates", {
+    const answer = await hub(new Request("https://hub.example/_node/mandates", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ ...m, signatures: { [who]: key(canonicalMandate(m, RP)) } }),
     }));
@@ -75,11 +75,11 @@ function split(fields: Partial<Mandate> = {}) {
     T, engine, ledger, deliveries, era,
     /** The hub stops answering at all, which is what `fetch` throws. */
     goDark() {
-      engine.readMandatesFrom(new RemoteMandates("http://hub.example", dead as never));
+      engine.readMandatesFrom(new RemoteMandates("https://hub.example", dead as never));
     },
     /** And comes back, at whatever era `era.old` says. */
     goLive() {
-      engine.readMandatesFrom(new RemoteMandates("http://hub.example", fetchImpl as never));
+      engine.readMandatesFrom(new RemoteMandates("https://hub.example", fetchImpl as never));
     },
     /** A later version of the household's own mandate, signed by it alone. */
     loosen(over: Partial<Mandate>) {
@@ -343,7 +343,7 @@ describe("§16.3, §16.5: a hub that cannot answer does not refuse a decision", 
     expect((await s.decideAll(decided.id, "returned")).state).toBe("decided");
 
     // A hub that answers and refuses is the other half of the same sentence.
-    s.engine.readMandatesFrom(new RemoteMandates("http://hub.example", (() => new Response("", { status: 503 })) as never));
+    s.engine.readMandatesFrom(new RemoteMandates("https://hub.example", (() => new Response("", { status: 503 })) as never));
     await expect(s.engine.present(s.own("miso-a").id, s.T)).rejects.toMatchObject({ code: "hub_refused" });
   });
 

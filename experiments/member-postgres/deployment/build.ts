@@ -1,8 +1,12 @@
 import {writeRuntimeManifest} from '../runtime-artifact.ts';
+import {supportedBunVersion} from '../config.ts';
 import {parseTarget} from './targets.ts';
 import { mkdir,copyFile,writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 // `bun deployment/build.ts [--target development|production] <new dir>`; development when omitted.
+if (!supportedBunVersion(Bun.version)) {
+  throw new Error('Build requires Bun 1.4.5 or a later compatible security release');
+}
 const {target,rest}=parseTarget(process.argv.slice(2));
 const destination=rest[0];if(!destination||rest.length!==1)throw new Error('Usage: build.ts [--target development|production] <explicit new isolated output directory>');
 await mkdir(resolve(destination));
@@ -16,3 +20,4 @@ await writeFile(resolve(destination,'package.json'),JSON.stringify({name:target.
 await writeFile(resolve(destination,'.vercelignore'),'.env*\n.agents\n.claude\n');
 const fingerprint=writeRuntimeManifest(destination,{id:target.deploymentID,environment:target.config.environment,origin:target.config.origin,epoch:1},target.config);
 console.log(`Built isolated Vercel artifact: ${fingerprint} (${target.name}, ${target.config.origin})`);
+console.log(`Build Bun runtime: ${Bun.version}`);

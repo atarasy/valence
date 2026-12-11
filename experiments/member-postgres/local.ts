@@ -3,6 +3,7 @@ import { migrateDatabase } from './migrate.ts';
 import { createPool, initialiseDeployment } from './store.ts';
 import { openPostgresMemberHTTP } from './http.ts';
 import { assertLocalDatabaseUrl, localPort, localIdentity, localConfig } from './local-shared.ts';
+import { supportedBunVersion } from './config.ts';
 
 /**
  * Running it locally (OPS-01). This is the member API `experiments/member-postgres`
@@ -16,6 +17,7 @@ import { assertLocalDatabaseUrl, localPort, localIdentity, localConfig } from '.
  * Vercel's own boundary: nothing here can reach Neon.
  */
 export async function startLocalServer() {
+ if(!supportedBunVersion(Bun.version))throw new Error('Local member server requires Bun 1.4.5 or a later compatible security release');
  const databaseUrl=process.env.LOCAL_DATABASE_URL;
  if(!databaseUrl)throw new Error('LOCAL_DATABASE_URL required (a local PostgreSQL connection string, e.g. postgres://127.0.0.1/atarasy_local)');
  assertLocalDatabaseUrl(databaseUrl);

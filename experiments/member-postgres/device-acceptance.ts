@@ -82,7 +82,7 @@ async function presentBox(r:ReturnType<typeof memberRuntime>,household:string,ma
  r.engine.registerConfig(config,sign(null,canonicalConfig(config),presenterPair.privateKey).toString('base64'));
  const disclosure={merchant:ids.merchant,product:null,version:'dev-acceptance-d1',items:[{label:'notice',value:'Development acceptance record. No goods are shipped and no payment is taken.'}]};
  r.engine.putDisclosure({...disclosure,signature:sign(null,canonicalDisclosure(disclosure),merchantPair.privateKey).toString('base64')});
- const offer=r.engine.createOffer({binding:'physical',household,purpose:'replenish',config_version:config.version,expires_at:at+DAY_MS,mandate,price_band:null,giver:null,candidates:[{product:ids.product,quantity:1,predicted_conversion:0.5,is_exploration:true,given_by:null}]});
+ const offer=r.engine.createOffer({presenter:ids.presenter,binding:'physical',household,purpose:'replenish',config_version:config.version,expires_at:at+DAY_MS,mandate,price_band:null,giver:null,candidates:[{product:ids.product,quantity:1,predicted_conversion:0.5,is_exploration:true,given_by:null}]});
  await r.engine.present(offer.id,at);
  r.deliveries.record({offer:offer.id,carriage:ACCEPTANCE_CARRIAGE,code:'dev-acceptance',status:'delivered',now:at});
  await r.engine.collect({offer:offer.id,consumed:offer.candidates.map(v=>v.id),returned:[],at});

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { androidAssertionOrigins } from '../member-login/assertion-origins.ts';
+export { supportedBunVersion } from '../../engine/src/common/runtime-version.ts';
 export type MemberRuntimeConfig = { environment:string; origin:string; rpID:string; androidAppOrigins:string[]; explorationRate:number; reminderLimit:0|1; recoveryGraceDays:number; dayBoundary:'UTC'; maximumLifetimeMs:number; maxSessionLifetimeMs:number; maximumBodyBytes:number; bodyTimeoutMs:number; maximumPending:number; budgetWindowMs:number; maximumRequests:number; maximumTrackedTokens:number; invitationLifetimeMs:number };
 /**
  * The shape of the runtime configuration a deployment is bound under. `.3`

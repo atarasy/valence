@@ -32,19 +32,23 @@ Two things, and no others.
 2. Find out which requirements the specification states but no component
    supplies. One was found on the first pass and is recorded below.
 
-It holds everything in memory by default, has no authentication and no identity
-root. The standalone launcher binds to `127.0.0.1` for trusted local use. Keep raw reference routes off public ingress.
+The standalone launcher holds state in memory by default and binds to `127.0.0.1`. Supply a 32-byte random value encoded as 64 lowercase hexadecimal characters in `VALENCE_REFERENCE_TOKEN`. Every request to the listener must present it in `X-Valence-Reference-Token`. Treat it as an operator credential. Use the same operator token for the two reference processes in a role-split fixture; settlement reports also require their separate report credential. Keep the listener behind the local operator boundary.
 
 Setting `METER_BASE_URL` swaps the in-memory ledger for `MeterLedger`, which
 speaks Meter's `authorize`, `commit` and `release` endpoints. That path has been
 exercised against a stand-in reproducing Meter's measured behaviour, and never
-against Meter itself. With `VALENCE_DB` set, the adapter stores its reservation metadata in the same SQLite database. Run one engine writer per database. Reconcile externally outstanding holds recorded before this storage change against the Meter ledger before resuming settlement.
+against Meter itself. With `VALENCE_DB` set, the adapter stores its reservation metadata in the same SQLite database. The reference launcher holds an exclusive SQLite writer lease for each file-backed database. Reconcile externally outstanding holds recorded before this storage change against the Meter ledger before resuming settlement.
+
+`METER_BASE_URL` and `VALENCE_HUB_URL` require HTTPS for network services. HTTP is limited to loopback. Requests use a deadline and refuse redirects. Remote response bodies are capped at 4 MiB.
 
 ## Running
 
+Use Bun 1.4.5 or a later compatible 1.x security release. The launcher checks the version before opening its store or listener.
+
 ```
 cd engine
-bun install
+bun install --frozen-lockfile
+export VALENCE_REFERENCE_TOKEN="$(openssl rand -hex 32)"
 VALENCE_EXPLORATION_RATE=0.2 VALENCE_RECOVERY_GRACE_DAYS=3 VALENCE_RP_ID=localhost \
   VALENCE_WEBAUTHN_ORIGINS=http://localhost:8790 bun run src/server.ts
 ```
@@ -143,6 +147,8 @@ The default deployment presents both roles in one process. The conformance
 harness also runs them separately. The engine asks the hub for mandates, the
 day's total and delivery records, and reports decided offers and settlements
 to the household's copy, as specified in §13.1 and §13.2.
+
+**Role-split settlement.** Point every engine for a payer at the same hub instance and persistent hub database. The reference uses UTC days and reserves the amount at that hub before moving money. Confirmed reports replace the reservation. An unresolved reservation continues to count toward capacity until the ledger outcome is reconciled. The operator must verify the provider outcome before clearing any outstanding reservation.
 
 ## Licence
 

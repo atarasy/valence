@@ -228,7 +228,7 @@ export function verifyAssertion(
   assertion: Assertion,
   publicKeyPem: string,
   relyingPartyId: string,
-  expectedOrigins?: readonly string[]
+  expectedOrigins: readonly string[] = [`https://${relyingPartyId}`]
 ): boolean {
   try {
     const clientData = Buffer.from(assertion.client_data_json, "base64");
@@ -246,10 +246,10 @@ export function verifyAssertion(
     // replayed here would be a person proving they made a key, not that they
     // agreed to this.
     if (parsed.type !== "webauthn.get") return false;
-    if (expectedOrigins && (
+    if (
       typeof parsed.origin !== "string" || !expectedOrigins.includes(parsed.origin) ||
       (parsed.crossOrigin !== undefined && parsed.crossOrigin !== false) || parsed.topOrigin !== undefined
-    )) return false;
+    ) return false;
     const authenticatorData = Buffer.from(assertion.authenticator_data, "base64");
     // The first 32 bytes name the site the assertion was made for. Until
     // 2026-09-11 nothing told an engine its own name, so this was not read.

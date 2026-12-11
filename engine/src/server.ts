@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { realpathSync } from "node:fs";
 import { ValenceEngine } from "./engine/offers.js";
 import { InMemoryLedger } from "./engine/ledger.js";
 import { MeterLedger } from "./engine/meter-ledger.js";
@@ -12,7 +14,13 @@ import { ApprovalDesk } from "./hub/approval.js";
 import { PermissionLedger } from "./hub/permissions.js";
 import { DeliveryRegister } from "./hub/delivery.js";
 import { Registry } from "./shared/registry.js";
+import { referenceFetch, referenceHandler, requireReferenceToken } from "./common/reference-auth.js";
+import { supportedBunVersion } from "./common/runtime-version.js";
 
+if (!supportedBunVersion(Bun.version)) {
+  throw new Error("Reference server requires Bun 1.4.5 or a later compatible security release");
+}
+const referenceToken = requireReferenceToken(process.env.VALENCE_REFERENCE_TOKEN);
 const rate = Number(process.env.VALENCE_EXPLORATION_RATE);
 if (!(rate > 0)) {
   console.error(
@@ -63,7 +71,21 @@ if (relyingPartyId.trim() === "") {
  * A role-split pair keeps two databases, one each, which is the point: the
  * person's side holds what is the person's.
  */
-const store = process.env.VALENCE_DB ? openStore(process.env.VALENCE_DB) : inMemoryStore();
+const databasePath = process.env.VALENCE_DB;
+const store = databasePath ? openStore(databasePath) : inMemoryStore();
+if (databasePath && databasePath !== ":memory:") {
+  // An independent SQLite transaction holds the process lease without
+  // blocking normal transactions in the business database.
+  const writerLease = new Database(`${realpathSync(databasePath)}.writer.sqlite`, { create: true });
+  try {
+    writerLease.run("PRAGMA busy_timeout=0");
+    writerLease.run("BEGIN EXCLUSIVE");
+  } catch {
+    writerLease.close();
+    throw new Error("Another reference server already holds this database's writer lease");
+  }
+  process.once("exit", () => writerLease.close());
+}
 // The ledger's reservations are kept in it too. They were not until
 // 2026-09-19: every reservation died with the process, so nothing presented
 // before a restart could settle at any amount. Found by a refutation pass.
@@ -134,17 +156,17 @@ const port = Number(process.env.PORT ?? 8787);
 const roles = rolesFrom(process.env.VALENCE_ROLES);
 
 // §13.1. An engine that does not present the hub has no register to read, and
-// asks the hub over the endpoints the specification already defines. Pointing
-// a deployment that runs both roles at a remote hub is allowed and pointless;
-// leaving it unset when the hub is absent is the mistake worth catching, and
-// it is caught here rather than at the first offer.
+// asks the hub over the endpoints the specification already defines. A local
+// hub and a separate hub would each claim authority over the same payer.
 // §7.5b, §13.1. The carriage on the approval and on the statement comes from
 // the hub's register. A process that presents the hub reads its own; one that
 // does not asks the hub over the route the specification already gives it.
 engine.readDeliveriesFrom(new LocalDeliveries(hub.deliveries));
 if (process.env.VALENCE_HUB_URL) {
-  engine.readMandatesFrom(new RemoteMandates(process.env.VALENCE_HUB_URL));
-  if (!roles.has("hub") && reportCredential === undefined) {
+  if (roles.has("hub")) throw new Error("VALENCE_HUB_URL is only supported by an engine-only reference server");
+  const hubFetch = referenceFetch(fetch, new Set([new URL(process.env.VALENCE_HUB_URL).origin]), referenceToken);
+  engine.readMandatesFrom(new RemoteMandates(process.env.VALENCE_HUB_URL, hubFetch));
+  if (reportCredential === undefined) {
     console.error(
       "VALENCE_ROLES presents the engine without the hub, and the hub takes a\n" +
         "settlement report only from the engine. Set VALENCE_ENGINE_REPORT_TOKEN on\n" +
@@ -152,10 +174,8 @@ if (process.env.VALENCE_HUB_URL) {
     );
     process.exit(1);
   }
-  engine.readTheDayFrom(new RemoteDay(process.env.VALENCE_HUB_URL, fetch, reportCredential));
-  if (!roles.has("hub")) {
-    engine.readDeliveriesFrom(new RemoteDeliveries(process.env.VALENCE_HUB_URL));
-  }
+  engine.readTheDayFrom(new RemoteDay(process.env.VALENCE_HUB_URL, hubFetch, reportCredential));
+  engine.readDeliveriesFrom(new RemoteDeliveries(process.env.VALENCE_HUB_URL, hubFetch));
 } else if (!roles.has("hub")) {
   console.error(
     "VALENCE_ROLES presents the engine without the hub, so this process holds no\n" +
@@ -164,21 +184,11 @@ if (process.env.VALENCE_HUB_URL) {
   process.exit(1);
 }
 
-// The reference routes include in-process operator capabilities. The launcher
-// trusts local callers only, and refuses browser requests addressed to other origins.
+// Operator routes require the deployment token even on loopback.
 const app = createApp(engine, hub, roles);
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port,
-  fetch(request) {
-    const url = new URL(request.url);
-    const origin = request.headers.get("origin");
-    if (!["localhost", "127.0.0.1"].includes(url.hostname) ||
-        (origin !== null && origin !== url.origin) ||
-        ["same-site", "cross-site"].includes(request.headers.get("sec-fetch-site") ?? "")) {
-      return Response.json({ error: "request_unavailable" }, { status: 403 });
-    }
-    return app(request);
-  },
+  fetch: referenceHandler(app, referenceToken),
 });
 console.log(`valence-engine listening on http://127.0.0.1:${server.port}`);

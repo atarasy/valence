@@ -89,7 +89,7 @@ export type EngineConfig = {
    * deployment the name is the hub's and the engine is told it.
    */
   relyingPartyId: string;
-  /** Exact browser origins allowed to submit a protocol decision assertion. */
+  /** Exact browser origins allowed to submit a protocol assertion. */
   decisionOrigins?: readonly string[];
   /** Appendix A: internal contextual statement opt-in; no HTTP route. */
   memberStatementScope?: MemberStatementScope;
@@ -182,7 +182,7 @@ export function explorationFloor(candidateCount: number, rate: number): number {
  * again is the same household (a refutation pass, 2026-09-22, measured the
  * stale row deleting a returned household's key on someone else's departure).
  */
-export type Departure = { household: string; left_at: number; left: number[]; returned_at: number | null };
+export type Departure = { household: string; left_at: number; left: number[]; returned_at: number | null; signature_generation?: string };
 
 export class ValenceEngine {
   private readonly offers: Map<string, Offer>;
@@ -230,7 +230,9 @@ export class ValenceEngine {
   private readonly memberStatementConfirmations: Map<string, string>;
   /** §16.3, question 66. The tail of each payer's settlements in flight. Memory only: it orders, it records nothing. */
   private readonly settling = new Map<string, Promise<void>>();
+  private readonly changingOffers = new Map<string, "decision" | "transition">();
   private readonly configs: Map<string, StoredPresenterConfig>;
+  private readonly presenterConfigs: Map<string, StoredPresenterConfig>;
   private readonly edges: Map<string, LineageEdge>;
   private readonly identities: Map<string, string>;
   /** §10a. Each merchant's own disclosure, as that merchant signed it. */
@@ -505,6 +507,7 @@ export class ValenceEngine {
     }
     this.memberStatementConfirmations = store.map("member_statement_confirmations");
     this.configs = store.map("configs");
+    this.presenterConfigs = store.map("presenter_configs");
     this.edges = store.map("edges");
     this.identities = store.map("identities");
     this.disclosures = store.map("disclosures");
@@ -629,8 +632,20 @@ export class ValenceEngine {
     return stored;
   }
 
+  private storedConfig(presenter: string, version: string): StoredPresenterConfig | undefined {
+    const scoped = this.presenterConfigs.get(JSON.stringify([presenter, version]));
+    const legacy = this.configs.get(version);
+    if (scoped?.presenter === presenter && scoped.version === version) return scoped;
+    return legacy?.presenter === presenter ? legacy : undefined;
+  }
+
+  private *catalogues(): IterableIterator<StoredPresenterConfig> {
+    yield* this.configs.values();
+    yield* this.presenterConfigs.values();
+  }
+
   registerConfig(config: PresenterConfig, signature?: string): PresenterConfig {
-    if (this.configs.has(config.version)) {
+    if (this.storedConfig(config.presenter, config.version)) {
       throw conflict("config_exists", `config ${config.version} already exists`);
     }
     const pem = this.identities.get(config.presenter);
@@ -661,7 +676,7 @@ export class ValenceEngine {
     // marker it held before revision 3 existed.
     const frozen = structuredClone(config);
     const revision = catalogueHasDisplayFields(config) ? 3 : 2;
-    this.configs.set(config.version, { ...frozen, __catalogueSignatureFormat: revision });
+    this.presenterConfigs.set(JSON.stringify([config.presenter, config.version]), { ...frozen, __catalogueSignatureFormat: revision });
     return structuredClone(frozen);
   }
 
@@ -710,7 +725,9 @@ export class ValenceEngine {
     // §14.3. The same key registering again is the same household coming back.
     if (this.isDeparted(key)) {
       const row = this.departedHouseholds.get(key)!;
-      this.departedHouseholds.set(key, { ...row, returned_at: Math.max(Date.now(), row.left_at + 1) });
+      this.departedHouseholds.set(key, {
+        ...row, returned_at: Math.max(Date.now(), row.left_at + 1), signature_generation: randomUUID(),
+      });
     }
     this.identities.set(key, publicKeyPem);
     if (attested) this.rootEndorsed.set(key, true);
@@ -724,6 +741,7 @@ export class ValenceEngine {
   // ---- offers --------------------------------------------------------------
 
   createOffer(input: {
+    presenter?: string;
     binding: Binding;
     household: string;
     purpose: Purpose;
@@ -750,7 +768,13 @@ export class ValenceEngine {
     if (householdOfMandate(input.mandate) !== input.household) {
       throw unprocessable("name_is_not_the_key", `mandate ${input.mandate} is not this household's`);
     }
-    const config = this.configs.get(input.config_version);
+    const versions = input.presenter === undefined
+      ? [...this.catalogues()].filter(config => config.version === input.config_version)
+      : [this.storedConfig(input.presenter, input.config_version)];
+    if (versions.length > 1) {
+      throw conflict("ambiguous_catalogue", "more than one presenter uses this catalogue version");
+    }
+    const config = versions[0];
     if (!config) {
       throw notFound(`no presenter config ${input.config_version}`);
     }
@@ -849,7 +873,7 @@ export class ValenceEngine {
     // Novelty is counted over every catalogue this presenter has registered,
     // not the one this offer names, so a narrower version cannot shrink it.
     const everyProduct = new Set<string>();
-    for (const cfg of this.configs.values()) {
+    for (const cfg of this.catalogues()) {
       if (cfg.presenter === config.presenter) {
         for (const ref of Object.keys(cfg.products)) everyProduct.add(ref);
       }
@@ -994,6 +1018,10 @@ export class ValenceEngine {
   }
 
   async present(offerId: string, now = Date.now(), giverSignature?: PersonalSignature): Promise<Offer> {
+    return this.changeOffer(offerId, undefined, () => this.presentOffer(offerId, now, giverSignature));
+  }
+
+  private async presentOffer(offerId: string, now: number, giverSignature?: PersonalSignature): Promise<Offer> {
     const offer = this.mustGet(offerId);
     if (offer.state !== "drafted") {
       throw conflict("bad_state", `cannot present an offer in ${offer.state}`);
@@ -1133,7 +1161,8 @@ export class ValenceEngine {
       }
       const key = this.identities.get(offer.giver);
       if (!key) throw unprocessable("unsigned", `no key is registered for giver ${offer.giver}`);
-      if (!verifyPersonal(canonicalGift(this.giftTerms(offer.id)), giverSignature, key, this.config.relyingPartyId)) {
+      const giftOrigins = [...this.assertionOrigins, ...(this.config.memberDecisionScope?.androidAppOrigins ?? [])];
+      if (!verifyPersonal(canonicalGift(this.giftTerms(offer.id)), giverSignature, key, this.config.relyingPartyId, giftOrigins)) {
         throw unprocessable("bad_signature", "the signature does not cover this gift");
       }
     } else if (giverSignature) {
@@ -1163,7 +1192,7 @@ export class ValenceEngine {
   /** A contextual assertion is never accepted through the legacy decision API. */
   async decideMember(envelope: MemberDecisionEnvelope, decisions: Parameters<ValenceEngine['decide']>[1], assertion: Assertion, now = Date.now()): Promise<Offer> {
     const fixed = structuredClone(envelope), lines = structuredClone(decisions), proof = structuredClone(assertion);
-    return this.decideInternal(fixed.offer, lines, proof, now, fixed);
+    return this.changeOffer(fixed.offer, now, () => this.decideInternal(fixed.offer, lines, proof, now, fixed), "decision");
   }
 
   async decide(
@@ -1172,7 +1201,8 @@ export class ValenceEngine {
     signature: string | Assertion,
     now = Date.now()
   ): Promise<Offer> {
-    return this.decideInternal(offerId, structuredClone(decisions), structuredClone(signature), now);
+    const lines = structuredClone(decisions), proof = structuredClone(signature);
+    return this.changeOffer(offerId, now, () => this.decideInternal(offerId, lines, proof, now), "decision");
   }
 
   private async decideInternal(
@@ -1386,7 +1416,7 @@ export class ValenceEngine {
     // wait, so the two land together or neither does.
     if (offer.state === "decided") this.decidedProtections.set(offer.id, fixed!);
     this.commit(offer);
-    if (offer.state === "decided") await this.settleIfNothingOwed(offer, now);
+    if (offer.state === "decided") await this.settleIfNothingOwed(offer, now, true);
     return offer;
   }
 
@@ -1412,7 +1442,7 @@ export class ValenceEngine {
    * of any kind leaves the set as it was, because this is the engine tidying
    * up and not a party asking.
    */
-  private async settleIfNothingOwed(offer: Offer, now: number): Promise<boolean> {
+  private async settleIfNothingOwed(offer: Offer, now: number, insideTransition = false): Promise<boolean> {
     if (offer.state !== "decided" && offer.state !== "expired") return false;
     // What a household kept and a maker or merchant gave is never charged
     // (clause 10), so a set of gifts kept owes nothing either; a second
@@ -1428,7 +1458,7 @@ export class ValenceEngine {
     if (offer.binding === "physical" && (this.recoveries.for(offer.id)?.collected_at ?? null) === null) return false;
     if (this.ledger.get(offer.id)?.status !== "held") return false;
     try {
-      await this.settleInternal(offer.id, now);
+      await this.settleInternal(offer.id, now, {}, undefined, insideTransition);
       return true;
     } catch (err) {
       if (err instanceof ValenceError) return false;
@@ -1485,11 +1515,12 @@ export class ValenceEngine {
   /** The deployment adapter supplies the complete envelope, never a verification boolean. */
   async withdrawMember(envelope: MemberWithdrawalEnvelope, assertion: Assertion, now = Date.now()): Promise<Offer> {
     const fixed = structuredClone(envelope), proof = structuredClone(assertion);
-    return this.withdrawDecisionsInternal(fixed.offer, { assertion: proof }, now, fixed);
+    return this.changeOffer(fixed.offer, now, () => this.withdrawDecisionsInternal(fixed.offer, { assertion: proof }, now, fixed));
   }
 
   async withdrawDecisions(offerId: string, sent: PersonalSignature, now = Date.now()): Promise<Offer> {
-    return this.withdrawDecisionsInternal(offerId, structuredClone(sent), now);
+    const proof = structuredClone(sent);
+    return this.changeOffer(offerId, now, () => this.withdrawDecisionsInternal(offerId, proof, now));
   }
 
   private async withdrawDecisionsInternal(offerId: string, sent: PersonalSignature, now: number, memberEnvelope?: MemberWithdrawalEnvelope): Promise<Offer> {
@@ -1557,7 +1588,7 @@ export class ValenceEngine {
     const withdrawalCovered = memberEnvelope
       ? 'assertion' in sent && verifyMemberWithdrawal(memberEnvelope, sent.assertion, householdKey,
           this.config.memberWithdrawalScope, this.config.relyingPartyId, this.memberWithdrawalReview(offerId, now).canonical, offer, now)
-      : verifyPersonal(canonicalWithdrawal(offer.id, offer.decided_at ?? 0), sent, householdKey, this.config.relyingPartyId);
+      : verifyPersonal(canonicalWithdrawal(offer.id, offer.decided_at ?? 0), sent, householdKey, this.config.relyingPartyId, this.assertionOrigins);
     if (!withdrawalCovered) {
       throw unprocessable("bad_signature", "the signature does not cover taking this set back");
     }
@@ -1630,6 +1661,7 @@ export class ValenceEngine {
   }
 
   remind(offerId: string, now = Date.now()): Offer {
+    this.requireIdleOffer(offerId);
     const offer = this.mustGet(offerId, now);
     if (offer.state !== "presented") {
       throw conflict("bad_state", `cannot remind an offer in ${offer.state}`);
@@ -1643,11 +1675,18 @@ export class ValenceEngine {
   }
 
   async withdraw(offerId: string, now = Date.now()): Promise<Offer> {
-    const offer = this.mustGet(offerId, now);
+    return this.changeOffer(offerId, now, () => this.withdrawOffer(offerId, now));
+  }
+
+  private async withdrawOffer(offerId: string, now: number): Promise<Offer> {
+    const offer = this.mustGet(offerId);
     // §2.1: withdraw leaves from drafted or presented. A signed decision is
     // the person's, and the presenter cannot void it by withdrawing under it.
     if (offer.state !== "drafted" && offer.state !== "presented") {
       throw conflict("bad_state", `cannot withdraw an offer in ${offer.state}`);
+    }
+    if (this.ledger.get(offer.id)) {
+      await this.ledger.release({ requestId: offer.id, reason: "withdrawn" });
     }
     for (const c of offer.candidates) {
       if (c.valence === "offered") {
@@ -1656,9 +1695,6 @@ export class ValenceEngine {
       }
     }
     offer.state = "withdrawn";
-    if (this.ledger.get(offer.id)) {
-      await this.ledger.release({ requestId: offer.id, reason: "withdrawn" });
-    }
     return this.commit(offer);
   }
 
@@ -1736,15 +1772,15 @@ export class ValenceEngine {
     offerId: string,
     now = Date.now(),
     confirmation: { signed?: PersonalSignature; disputed?: string[] } = {},
-    memberEnvelope?: MemberStatementEnvelope
+    memberEnvelope?: MemberStatementEnvelope,
+    insideTransition = false
   ): Promise<Settlement> {
+    if (!insideTransition) this.requireIdleOffer(offerId);
     const offer = this.mustGet(offerId, now);
     const payer = offer.giver ?? offer.household;
     const prior = this.settling.get(payer) ?? Promise.resolve();
-    const run = prior.then(
-      () => this.settleUnserialised(offerId, now, confirmation, memberEnvelope),
-      () => this.settleUnserialised(offerId, now, confirmation, memberEnvelope)
-    );
+    const settle = () => this.settleUnserialised(offerId, now, confirmation, memberEnvelope);
+    const run = prior.then(() => insideTransition ? settle() : this.changeOffer(offerId, now, settle));
     const tail = run.then(() => undefined, () => undefined);
     this.settling.set(payer, tail);
     try {
@@ -1879,7 +1915,7 @@ export class ValenceEngine {
       if (memberEnvelope) {
         if (memberEnvelope.canonical !== bytes.toString()) throw unprocessable("bad_signature", "Statement changed during verification.");
       } else {
-        if (!verifyPersonal(bytes, sent, householdKey, this.config.relyingPartyId)) {
+        if (!verifyPersonal(bytes, sent, householdKey, this.config.relyingPartyId, this.assertionOrigins)) {
           throw unprocessable("bad_signature", "the signature does not cover this settlement statement");
         }
       }
@@ -1951,7 +1987,7 @@ export class ValenceEngine {
     let consumed = 0;
     let disputedAmount = 0;
     let lost = 0;
-    const config = this.configs.get(offer.config_version);
+    const config = this.storedConfig(offer.presenter, offer.config_version);
     if (!config) {
       // §6.3. A settlement uses the version stamped at creation. A missing
       // version is a failure, never a fallback to the current catalogue.
@@ -2068,7 +2104,13 @@ export class ValenceEngine {
           await this.dailyCeilingRead(offer.giver ?? offer.household, now),
           known(fixed?.ceiling_daily)
         );
-    if (ceilingDaily != null && charged > 0) {
+    let settledAt = now;
+    if (charged > 0 && this.daySource.reserveDaily) {
+      settledAt = await this.daySource.reserveDaily({
+        offer: offer.id, household: payer, amount: charged, settled_at: now,
+        since: (this.config.dayStart ?? utcMidnight)(now), ceiling: ceilingDaily,
+      });
+    } else if (ceilingDaily != null && charged > 0) {
       const dayStart = (this.config.dayStart ?? utcMidnight)(now);
       // §16.3. The sum comes from the person's own copy, not from this
       // engine's settlements: an engine summing its own is a merchant
@@ -2093,7 +2135,7 @@ export class ValenceEngine {
 
     const settlement: Settlement = {
       offer: offer.id,
-      settled_at: now,
+      settled_at: settledAt,
       kept_amount: kept,
       consumed_amount: consumed,
       // §6.5. Not charged here; the merchant's to pursue outside the rail.
@@ -2111,7 +2153,7 @@ export class ValenceEngine {
       signed_by: offer.presenter,
       signed_as: "agent",
       receipt: createHash("sha256")
-        .update(`${offer.id}:${now}:${kept}:${consumed}:${offer.presenter}`)
+        .update(`${offer.id}:${settledAt}:${kept}:${consumed}:${offer.presenter}`)
         .digest("hex"),
     };
     // §14.2, question 66. Made here, said so here, **and said first**: the two
@@ -2127,13 +2169,9 @@ export class ValenceEngine {
     // carries an amount and a date and nothing about what was in the offer: a
     // copy that carried products would be a second vertical ledger on the
     // person's side rather than the person's own.
-    // **The offer is settled before the day is told.** The report goes to the
-    // hub, which on a split deployment is another process, and a failure there
-    // left the settlement written and the reserve moved while the offer stayed
-    // `decided`: nothing could withdraw it, settle it or move it again. Found
-    // by a second refutation pass over question 62. A failed report now leaves
-    // a settled offer and a day copy short by this amount, which §16.3 already
-    // says is not atomic across processes.
+    // Persist the settlement before reporting so a report failure can be
+    // retried without another charge. In a split deployment the hub keeps
+    // counting the pending reservation against the payer until it is reported.
     offer.state = "settled";
     this.commit(offer);
     return this.reportDay(settlement);
@@ -2237,6 +2275,10 @@ export class ValenceEngine {
     at?: number;
   }): Promise<Recovery> {
     const at = input.at ?? Date.now();
+    return this.changeOffer(input.offer, at, () => this.collectOffer(input, at));
+  }
+
+  private async collectOffer(input: Parameters<ValenceEngine['collect']>[0], at: number): Promise<Recovery> {
     const offer = this.mustGet(input.offer, at);
     // §11.2, question 46. A collection resolves open lines, so it belongs to a
     // box still `presented`, or one `decided` by the household that has not
@@ -2258,7 +2300,7 @@ export class ValenceEngine {
       offer.candidates.some((c) => (c.valence === "kept" || c.valence === "defaulted") && !c.given_by);
     const fixed = offer.state === "presented" ? await this.protectionsAt(offer, at, mayOwe) : undefined;
     const row = this.recoveries.collect({ ...input, candidates: offer.candidates, at });
-    const after = this.applyRecoveryTo(input.offer, at);
+    const after = this.foldRecovery(input.offer, at);
     if (fixed && after.state === "decided" && after.decided_at === at) this.decidedProtections.set(after.id, fixed);
     return row;
   }
@@ -2271,6 +2313,11 @@ export class ValenceEngine {
    * happened and not on the day the deadline passes.
    */
   applyRecoveryTo(offerId: string, now = Date.now()): Offer {
+    this.requireIdleOffer(offerId);
+    return this.foldRecovery(offerId, now);
+  }
+
+  private foldRecovery(offerId: string, now: number): Offer {
     const offer = this.mustGet(offerId);
     applyRecovery(offer, this.recoveries.for(offerId), now);
     if (
@@ -2291,6 +2338,7 @@ export class ValenceEngine {
   sweep(now = Date.now()): Offer[] {
     const touched: Offer[] = [];
     for (const offer of this.offers.values()) {
+      if (this.changingOffers.has(offer.id)) continue;
       const before = offer.state;
       if (this.applyExpiry(offer, now)) this.commit(offer);
       if (offer.state !== before) touched.push(offer);
@@ -2413,10 +2461,11 @@ export class ValenceEngine {
    * enumerates, and the caller reaches it only through the route, which
    * requires a grant and leaves a row in the household's own record.
    */
-  hasBeenGiven(household: string, product: string): boolean {
+  hasBeenGiven(household: string, product: string, merchant?: string): boolean {
     for (const edge of this.edges.values()) {
       // §7.1. Only an attested edge makes a product known to a household.
-      if (edge.attested && edge.to === household && edge.product === product) return true;
+      if (edge.attested && edge.to === household && edge.product === product &&
+          (merchant === undefined || edge.merchant === merchant)) return true;
     }
     return false;
   }
@@ -2533,6 +2582,10 @@ export class ValenceEngine {
   /** §14b. The name a member's device signs for, which an assertion names. */
   get relyingPartyId(): string {
     return this.config.relyingPartyId;
+  }
+
+  get assertionOrigins(): readonly string[] {
+    return this.config.decisionOrigins!;
   }
 
   /** The registered public key for a name, if there is one. */
@@ -2846,7 +2899,7 @@ export class ValenceEngine {
 
   /** Clauses 5 and 43. Every catalogue version this presenter registered. */
   configsForPresenter(presenter: string): PresenterConfig[] {
-    return [...this.configs.values()].filter((c) => c.presenter === presenter)
+    return [...this.catalogues()].filter((c) => c.presenter === presenter)
       .map(({ version, presenter, products }) => structuredClone({ version, presenter, products }));
   }
 
@@ -3034,6 +3087,7 @@ export class ValenceEngine {
    * three more of them besides this method.
    */
   deleteOfferRecord(offerId: string): Record<string, number> {
+    this.requireIdleOffer(offerId);
     const counts: Record<string, number> = {};
     const bump = (key: string, had: boolean) => {
       if (had) counts[key] = (counts[key] ?? 0) + 1;
@@ -3112,6 +3166,17 @@ export class ValenceEngine {
     return !!row && (row.returned_at === null || row.returned_at < row.left_at);
   }
 
+  householdSignatureGeneration(household: string): string | undefined {
+    const row = this.departedHouseholds.get(household);
+    if (!row || this.isDeparted(household)) return;
+    if (row.signature_generation) return row.signature_generation;
+    // Older rows already record the return. Give that enrolment a stable
+    // generation before accepting its first signed request.
+    const generation = randomUUID();
+    this.departedHouseholds.set(household, { ...row, signature_generation: generation });
+    return generation;
+  }
+
   /** §14.3. Every departure row this host holds, including households that came back. */
   departures(): Departure[] {
     return [...this.departedHouseholds.values()];
@@ -3143,8 +3208,28 @@ export class ValenceEngine {
     // The physical binding can change a candidate's valence at the deadline
     // and leave the offer presented, so what decides the write is whether
     // anything changed and not whether the state did.
-    if (now !== undefined && this.applyExpiry(offer, now)) this.commit(offer);
+    if (now !== undefined && !this.changingOffers.has(offerId) && this.applyExpiry(offer, now)) this.commit(offer);
     return offer;
+  }
+
+  private requireIdleOffer(offerId: string): void {
+    if (this.changingOffers.has(offerId)) throw conflict("offer_busy", "an offer transition is already in progress");
+  }
+
+  private async changeOffer<T>(
+    offerId: string, now: number | undefined, work: () => Promise<T>, kind: "decision" | "transition" = "transition"
+  ): Promise<T> {
+    if (kind === "decision" && this.changingOffers.get(offerId) === "decision") {
+      throw conflict("already_decided", "another decision for this offer is in progress");
+    }
+    this.requireIdleOffer(offerId);
+    this.mustGet(offerId, now);
+    this.changingOffers.set(offerId, kind);
+    try {
+      return await work();
+    } finally {
+      this.changingOffers.delete(offerId);
+    }
   }
 
   /**

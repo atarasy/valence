@@ -3,5 +3,5 @@
   "private": true,
   "type": "module",
   "scripts": { "test": "bun test" },
-  "dependencies": { "@simplewebauthn/server": "14.0.1" }
+  "dependencies": { "@simplewebauthn/server": "14.0.2" }
 }

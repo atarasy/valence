@@ -1,6 +1,7 @@
 import { conflict, unprocessable, ValenceError } from "../common/errors.js";
 import type { Store } from "../common/store.js";
 import type { Ledger, Reservation } from "./ledger.js";
+import { remoteBase, remoteFetch, remoteText } from "./remote-http.js";
 
 /**
  * A `Ledger` backed by Meter.
@@ -47,11 +48,13 @@ export class MeterLedger implements Ledger {
    */
   private readonly held: Map<string, Reservation>;
   private readonly writes = new Map<string, Promise<void>>();
+  private readonly base: string;
 
   constructor(private readonly config: MeterConfig, store?: Store) {
     if (!config.baseUrl || !config.serviceId || !config.apiKey) {
       throw new Error("MeterLedger needs baseUrl, serviceId and apiKey");
     }
+    this.base = remoteBase(config.baseUrl);
     this.held = store?.map<Reservation>("meter_reservations") ?? new Map();
   }
 
@@ -67,21 +70,15 @@ export class MeterLedger implements Ledger {
   }
 
   private async post(path: string, body: unknown): Promise<unknown> {
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(),
-      this.config.timeoutMs ?? 10_000
-    );
     try {
-      const response = await fetch(`${this.config.baseUrl}${path}`, {
+      const response = await remoteFetch(fetch, `${this.base}${path}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${this.config.apiKey}`,
         },
         body: JSON.stringify(body),
-        signal: controller.signal,
-      });
+      }, this.config.timeoutMs);
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
         throw new ValenceError(
@@ -90,13 +87,11 @@ export class MeterLedger implements Ledger {
           "Meter declined the ledger operation"
         );
       }
-      const text = await response.text();
+      const text = await remoteText(response);
       return text === "" ? undefined : JSON.parse(text);
     } catch (error) {
       if (error instanceof ValenceError) throw error;
       throw new ValenceError(502, "ledger_unavailable", "Meter could not complete the ledger operation");
-    } finally {
-      clearTimeout(timer);
     }
   }
 

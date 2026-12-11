@@ -50,11 +50,23 @@ export async function openMemberHTTP(path:string,input:MemberRuntimeConfig) {
    const auth=request.headers.get('authorization')??'';
    if(!/^Bearer amr1_[A-Za-z0-9_-]{43}$/.test(auth))return json({error:'unauthorised'},401);
    if(closed||pending>=c.maximumPending)return json({error:'unavailable'},503);
-   const token=auth.slice(7),at=Date.now(),key=createHash('sha256').update(token).digest('hex');
-   for(const [k,v]of budgets)if(v.until<=at)budgets.delete(k);
-   let budget=budgets.get(key);if(!budget){if(budgets.size>=c.maximumTrackedTokens)return json({error:'unavailable'},503);budget={until:at+c.budgetWindowMs,used:0};budgets.set(key,budget);}
-   if(budget.used>=c.maximumRequests)return json({error:'rate_limited'},429);budget.used++;pending++;
+   const token=auth.slice(7);
+   pending++;
    try {
+    const admission=tail.then(()=>api.resolveSession(token));
+    tail=admission.catch(()=>{});
+    const session=await admission;
+    if(!session)return json({error:'operation_unavailable'},404);
+    const at=Date.now();
+    for(const [key,value]of budgets)if(value.until<=at)budgets.delete(key);
+    let budget=budgets.get(session.id);
+    if(!budget){
+     if(budgets.size>=c.maximumTrackedTokens)return json({error:'unavailable'},503);
+     budget={until:Math.min(at+c.budgetWindowMs,session.expiresAt),used:0};
+     budgets.set(session.id,budget);
+    }
+    if(budget.used>=c.maximumRequests)return json({error:'rate_limited'},429);
+    budget.used++;
     let body:unknown;
     if(method==='POST'){if(request.headers.get('content-type')?.split(';')[0]?.trim()!=='application/json')return json({error:'invalid_request'},400);try{body=await inputBody(request,c.maximumBodyBytes,c.bodyTimeoutMs);}catch{return json({error:'invalid_body'},400);}}
     if(request.signal.aborted)return json({error:'invalid_request'},400);
