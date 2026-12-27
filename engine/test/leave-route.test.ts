@@ -87,7 +87,16 @@ test("a returning household signs leave and export within its current enrolment"
   const pem = MANDATE_PAIR.publicKey.export({ type: "spki", format: "pem" }).toString();
   expect((await post(h, HOUSEHOLD, signedLeave(HOUSEHOLD, rpID))).status).toBe(200);
   h.engine.registerIdentity(HOUSEHOLD, pem);
-  const { generation } = await (await h.app(new Request(path(HOUSEHOLD)))).json();
+  async function currentGeneration(): Promise<string> {
+    const response = await h.app(new Request(path(HOUSEHOLD)));
+    expect(response.status).toBe(200);
+    const data: unknown = await response.json();
+    if (!data || typeof data !== "object" || !("generation" in data) || typeof data.generation !== "string") {
+      throw new Error("Missing household generation");
+    }
+    return data.generation;
+  }
+  const generation = await currentGeneration();
   expect(typeof generation).toBe("string");
   const signed = (canonical: typeof canonicalLeave, selected?: string) => {
     const at = Date.now();
@@ -100,8 +109,8 @@ test("a returning household signs leave and export within its current enrolment"
   expect((await exportNode(generation)).status).toBe(200);
   expect((await post(h, HOUSEHOLD, signed(canonicalLeave, generation))).status).toBe(200);
   h.engine.registerIdentity(HOUSEHOLD, pem);
-  const returned = await (await h.app(new Request(path(HOUSEHOLD)))).json();
-  expect(returned.generation).not.toBe(generation);
-  expect((await exportNode(returned.generation)).status).toBe(200);
+  const returned = await currentGeneration();
+  expect(returned).not.toBe(generation);
+  expect((await exportNode(returned)).status).toBe(200);
 });
 
