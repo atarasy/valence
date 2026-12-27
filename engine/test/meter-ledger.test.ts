@@ -28,7 +28,8 @@ const ledgerCalls: { path: string; body: Record<string, unknown> }[] = [];
 let balance = 1_000_000;
 
 const server = Bun.serve({
-  port: 0,
+  hostname: "127.0.0.1",
+  port: Number(process.env.METER_TEST_PORT ?? 0),
   async fetch(request) {
     const url = new URL(request.url);
     const body = (await request.json()) as Record<string, unknown>;
@@ -72,7 +73,7 @@ afterAll(() => server.stop(true));
 
 const makeLedger = (store?: Store) =>
   new MeterLedger({
-    baseUrl: `http://localhost:${server.port}`,
+    baseUrl: `http://127.0.0.1:${server.port}`,
     serviceId: "svc-test",
     apiKey: "key-test",
     tool: "valence.offer",
@@ -130,7 +131,7 @@ describe("the stand-in behaves as Meter was measured to", () => {
     // If this ever fails, the stand-in has drifted into an idealised ledger
     // and every test below stops proving anything.
     rows.set("direct", { requestId: "direct", credits: 100, status: "held" });
-    const response = await fetch(`http://localhost:${server.port}/api/v1/meter/commit`, {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/meter/commit`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ requestId: "direct", credits: 5_000 }),
